@@ -255,6 +255,59 @@ pub fn extract_archive(
     Ok(())
 }
 
+/// List internal entries of a RAR/CBR archive using `unrar lt -p-`.
+pub fn list_archive_contents_unrar(archive_path: &Path) -> Result<Vec<String>> {
+    let rar_out = Command::new("unrar")
+        .arg("lt")
+        .arg("-p-")
+        .arg("--")
+        .arg(archive_path)
+        .output()
+        .context("Failed to execute `unrar lt`")?;
+    if !rar_out.status.success() {
+        return Err(anyhow!(
+            "unrar failed to list archive `{}`: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&rar_out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&rar_out.stdout);
+    let mut files = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut is_file = false;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if let Some(name) = current_name.take() {
+                if is_file && !is_os_junk(Path::new(&name)) {
+                    files.push(name);
+                }
+            }
+            is_file = false;
+            continue;
+        }
+        let trimmed_start = line.trim_start();
+        if let Some(name) = trimmed_start.strip_prefix("Name: ") {
+            if let Some(prev) = current_name.take() {
+                if is_file && !is_os_junk(Path::new(&prev)) {
+                    files.push(prev);
+                }
+            }
+            current_name = Some(name.to_string());
+            is_file = false;
+        } else if let Some(kind) = trimmed_start.strip_prefix("Type: ") {
+            is_file = kind.trim().eq_ignore_ascii_case("File");
+        }
+    }
+    if let Some(name) = current_name {
+        if is_file && !is_os_junk(Path::new(&name)) {
+            files.push(name);
+        }
+    }
+    files.sort_by(|a, b| natord::compare(a, b));
+    Ok(files)
+}
+
 /// List internal entries of an archive using `7z l -slt` with `unrar lt` fallback for RAR/CBR.
 pub fn list_archive_contents(archive_path: &Path) -> Result<Vec<String>> {
     let output = Command::new("7z")
@@ -305,50 +358,8 @@ pub fn list_archive_contents(archive_path: &Path) -> Result<Vec<String>> {
         return Ok(files);
     }
 
-    if let Ok(rar_out) = Command::new("unrar")
-        .arg("lt")
-        .arg("-p-")
-        .arg("-idq")
-        .arg("--")
-        .arg(archive_path)
-        .output()
-    {
-        if rar_out.status.success() {
-            let stdout = String::from_utf8_lossy(&rar_out.stdout);
-            let mut files = Vec::new();
-            let mut current_name: Option<String> = None;
-            let mut is_file = false;
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    if let Some(name) = current_name.take() {
-                        if is_file && !is_os_junk(Path::new(&name)) {
-                            files.push(name);
-                        }
-                    }
-                    is_file = false;
-                    continue;
-                }
-                if let Some(name) = trimmed.strip_prefix("Name: ") {
-                    if let Some(prev) = current_name.take() {
-                        if is_file && !is_os_junk(Path::new(&prev)) {
-                            files.push(prev);
-                        }
-                    }
-                    current_name = Some(name.to_string());
-                    is_file = false;
-                } else if let Some(kind) = trimmed.strip_prefix("Type: ") {
-                    is_file = kind.eq_ignore_ascii_case("File");
-                }
-            }
-            if let Some(name) = current_name {
-                if is_file && !is_os_junk(Path::new(&name)) {
-                    files.push(name);
-                }
-            }
-            files.sort_by(|a, b| natord::compare(a, b));
-            return Ok(files);
-        }
+    if let Ok(files) = list_archive_contents_unrar(archive_path) {
+        return Ok(files);
     }
 
     Err(anyhow!(
@@ -356,6 +367,45 @@ pub fn list_archive_contents(archive_path: &Path) -> Result<Vec<String>> {
         archive_path.display(),
         String::from_utf8_lossy(&output.stderr).trim()
     ))
+}
+
+/// Extract a single internal file from a RAR/CBR archive into `extract_dir` using `unrar e`.
+pub fn extract_single_file_unrar(
+    archive_path: &Path,
+    internal_path: &str,
+    extract_dir: &Path,
+) -> Result<PathBuf> {
+    fs::create_dir_all(extract_dir)?;
+    let canonical = archive_path.canonicalize()?;
+    let rar_out = Command::new("unrar")
+        .arg("e")
+        .arg("-p-")
+        .arg("-y")
+        .arg("-o+")
+        .arg("-idq")
+        .current_dir(extract_dir)
+        .arg("--")
+        .arg(&canonical)
+        .arg(internal_path)
+        .output()
+        .context("Failed to execute `unrar e`")?;
+    if !rar_out.status.success() {
+        return Err(anyhow!(
+            "unrar failed to extract `{internal_path}` from `{}`: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&rar_out.stderr).trim()
+        ));
+    }
+    fix_extracted_permissions(extract_dir)?;
+    let base = Path::new(internal_path)
+        .file_name()
+        .ok_or_else(|| anyhow!("Invalid internal path `{internal_path}`"))?;
+    let extracted = extract_dir.join(base);
+    anyhow::ensure!(
+        extracted.is_file(),
+        "Missing extracted file: {internal_path}"
+    );
+    Ok(extracted)
 }
 
 /// Extract a single internal file from an archive into `extract_dir` (`7z e` with `unrar e` fallback).
@@ -380,24 +430,7 @@ pub fn extract_single_file(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let ok_7z = output.status.success() && !stdout.contains("No files to process");
     if !ok_7z {
-        let rar_out = Command::new("unrar")
-            .arg("e")
-            .arg("-p-")
-            .arg("-y")
-            .arg("-o+")
-            .arg("-idq")
-            .current_dir(extract_dir)
-            .arg("--")
-            .arg(&canonical)
-            .arg(internal_path)
-            .output();
-        let ok_rar = rar_out.as_ref().is_ok_and(|o| o.status.success());
-        if !ok_rar {
-            return Err(anyhow!(
-                "Failed to extract `{internal_path}` from `{}`",
-                archive_path.display()
-            ));
-        }
+        return extract_single_file_unrar(archive_path, internal_path, extract_dir);
     }
     fix_extracted_permissions(extract_dir)?;
     let base = Path::new(internal_path)

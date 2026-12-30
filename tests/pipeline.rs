@@ -1,5 +1,6 @@
 use comiceater::archive::{
-    convert_to_cbz, find_inputs, list_archive_contents, move_with_dupe_fallback, remove_empty_dirs,
+    convert_to_cbz, extract_single_file_unrar, find_inputs, list_archive_contents,
+    list_archive_contents_unrar, move_with_dupe_fallback, remove_empty_dirs,
 };
 use comiceater::config::{CliOverrides, ResolvedConfig, SeriesFolderConfig};
 use comiceater::komga::extract_and_censor_cover;
@@ -734,11 +735,15 @@ fn find_inputs_discovers_sibling_loose_folders_next_to_archives() {
 fn cover_extraction_supports_rar_cbr_and_auto_orients_blurred_covers() {
     let tmp = tempdir().unwrap();
 
-    // 1. RAR/CBR listing & single-file cover extraction via unrar fallback
+    // 1. RAR/CBR listing & single-file extraction via both generic and direct unrar fallback paths
     let cbr = tmp.path().join("Book.cbr");
     let page = image("png:-");
     fs::write(&cbr, rar(&page)).unwrap();
     assert_eq!(list_archive_contents(&cbr).unwrap(), ["page.png"]);
+    assert_eq!(list_archive_contents_unrar(&cbr).unwrap(), ["page.png"]);
+    let unrar_out = tmp.path().join("unrar_single");
+    let extracted = extract_single_file_unrar(&cbr, "page.png", &unrar_out).unwrap();
+    assert_eq!(fs::read(extracted).unwrap(), page);
     let scratch = tmp.path().join("scratch");
     let cbr_cover = cbr.with_extension("png");
     extract_and_censor_cover(&cbr, 0, &scratch, &cbr_cover).unwrap();
