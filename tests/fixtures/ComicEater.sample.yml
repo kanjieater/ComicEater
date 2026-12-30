@@ -89,10 +89,7 @@ seriesFolders:
   - 'x'
   shouldDownloadCover: true
   seriesMapping:
-    "彼岸島 最後の47日間":
-    - 彼岸島 最後の47日間
-    "彼岸島 最後の48日間":
-    - 彼岸島 最後の48日間
+    "見本の本": ["Sample Book"]
 
 - seriesRoot: /collection/雑誌/
   queueFolders:
@@ -129,44 +126,8 @@ seriesFolders:
   shouldDownloadCover: false
   offline: true
   seriesMapping:
-    "good! アフタヌーン":
-      - "good!アフタヌーン"
-      - "good! アフタヌーン"
-      - "good! afternoon"
-      - "good!afternoon"
-      - "good afternoon"
-    "アフタヌーン":
-      - "アフタヌーン"
-      - "afternoon"
-    "週刊少年ジャンプ":
-      - "週刊少年ジャンプ"
-      - "少年ジャンプ"
-      - "ShonenJump"
-      - "Shonen Jump"
-    "グランドジャンプ":
-      - "グランドジャンプ"
-      - "GrandJump"
-      - "Grand Jump"
-    "週刊少年チャンピオン":
-      - "週刊少年チャンピオン"
-      - "weeklyshonenChampion"
-      - "weekly shonen Champion"
-    "月刊少年チャンピオン":
-      - "月刊少年チャンピオン"
-      - "shonenChampion"
-      - "shonen Champion"
-    "週刊少年マガジン":
-      - "週刊少年マガジン"
-      - "shounenmagazine"
-      - "shounen magazine"
-      - "shonenmagazine"
-      - "shonen magazine"
-    "週刊少年サンデー":
-      - "週刊少年サンデー"
-      - "shounensunday"
-      - "shounen sunday"
-      - "shonensunday"
-      - "shonen sunday"
+    "demo! サンプル誌": ["demo!サンプル誌", "demo! サンプル誌", "demo monthly"]
+    "サンプル誌": ["サンプル誌", "monthly"]
 
 defaults:
   seriesFolders:
@@ -201,7 +162,7 @@ defaults:
   - "【一般コミック】"
   - "[一般コミック]"
   - "【コミック】"
-  - "[aKraa]"
+  - "[SampleTag]"
   - "[Raw]"
   - "[lq]"
   - "[end]"

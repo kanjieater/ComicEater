@@ -1,15 +1,17 @@
 use crate::config::SeriesFolderConfig;
 use crate::format::remove_junk;
 use crate::image_ops::{convert_avif_to_webp, list_images, validate_image_dir};
-use crate::utils::{get_path_data, is_os_junk};
+use crate::series_finder::get_file_metadata;
+use crate::utils::{clamp_filename_bytes, get_path_data, is_os_junk};
 use anyhow::{anyhow, Context, Result};
 use fs2::FileExt;
+use rustix::fs::{renameat_with, RenameFlags, CWD};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use walkdir::WalkDir;
 
 pub const ARCHIVE_EXTENSIONS: &[&str] = &["7z", "rar", "zip", "cbr", "cbz", "cb7"];
@@ -35,6 +37,7 @@ pub fn acquire_lock(lock_path: &Path) -> Result<File> {
     }
     let file = File::options()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)
@@ -49,24 +52,33 @@ pub fn move_file(from: &Path, to: &Path, overwrite: bool) -> std::result::Result
     if from == to {
         return Ok(());
     }
-    if to.exists() && !overwrite {
-        return Err(MoveError::Duplicate {
-            from: from.to_path_buf(),
-            to: to.to_path_buf(),
-        });
-    }
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) => {
-            // EXDEV: cross-device link — copy to temp sibling then rename, or direct copy + remove
-            fs::copy(from, to)?;
-            fs::remove_file(from)?;
-            Ok(())
+    let parent = to.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let publish = |source: &Path| {
+        if overwrite {
+            fs::rename(source, to)
+        } else {
+            renameat_with(CWD, source, CWD, to, RenameFlags::NOREPLACE)
+                .map_err(std::io::Error::from)
         }
-        Err(e) => Err(MoveError::Io(e)),
+    };
+    let result = match publish(from) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices && from.is_file() => {
+            let staging = tempfile::NamedTempFile::new_in(parent)?;
+            fs::copy(from, staging.path())?;
+            staging.as_file().sync_all()?;
+            publish(staging.path()).and_then(|()| fs::remove_file(from))
+        }
+        result => result,
+    };
+    match result {
+        Err(e) if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(MoveError::Duplicate {
+                from: from.into(),
+                to: to.into(),
+            })
+        }
+        other => other.map_err(MoveError::Io),
     }
 }
 
@@ -86,10 +98,17 @@ pub fn move_with_dupe_fallback(
             fs::create_dir_all(&dupe_dir)?;
             let mut dupe_path = dupe_dir.join(file_name);
             // If potentialDupes already has the same name, disambiguate instead of failing
-            if dupe_path.exists() {
+            if dupe_path.try_exists()? {
                 let pd = get_path_data(&dupe_path.to_string_lossy());
-                let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
-                dupe_path = dupe_dir.join(format!("{}-{stamp}{}", pd.file_name, pd.ext));
+                for index in 2.. {
+                    dupe_path = dupe_dir.join(clamp_filename_bytes(
+                        &pd.file_name,
+                        &format!("-{index}{}", pd.ext),
+                    ));
+                    if !dupe_path.try_exists()? {
+                        break;
+                    }
+                }
             }
             warn!(
                 "Archive already exists at `{}`; routing to potentialDupes: `{}`",
@@ -128,6 +147,7 @@ pub fn find_archives(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
 pub fn validate_archive(archive_path: &Path) -> Result<ArchiveBackend> {
     let status_7z = Command::new("7z")
         .arg("t")
+        .arg("-spd")
         .arg("--")
         .arg(archive_path)
         .output()
@@ -158,23 +178,27 @@ pub fn validate_archive(archive_path: &Path) -> Result<ArchiveBackend> {
 /// Ensure all extracted directories and files are owner-readable/writable (fixes mode `000`
 /// archive entries that caused 375+ ImageMagick `Permission denied` errors in the logs).
 pub fn fix_extracted_permissions(root: &Path) -> Result<()> {
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if let Ok(meta) = fs::metadata(path) {
-            let mut perms = meta.permissions();
-            let mode = perms.mode();
-            let desired = if meta.is_dir() {
-                mode | 0o700
-            } else {
-                mode | 0o600
-            };
-            if desired != mode {
-                perms.set_mode(desired);
-                let _ = fs::set_permissions(path, perms);
+    // Repair each directory before descending into it, including mode-000 directories.
+    fn repair(path: &Path) -> Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            meta.is_file() || meta.is_dir(),
+            "Unsupported archive entry: {}",
+            path.display()
+        );
+        let mode = meta.permissions().mode() & 0o777;
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(mode | if meta.is_dir() { 0o700 } else { 0o600 }),
+        )?;
+        if meta.is_dir() {
+            for child in fs::read_dir(path)? {
+                repair(&child?.path())?;
             }
         }
+        Ok(())
     }
-    Ok(())
+    repair(root)
 }
 
 pub fn extract_archive(
@@ -183,13 +207,28 @@ pub fn extract_archive(
     backend: ArchiveBackend,
 ) -> Result<()> {
     fs::create_dir_all(dest_dir)?;
+    if backend == ArchiveBackend::SevenZip {
+        let mut paths = HashSet::new();
+        for entry in list_archive_contents(archive_path)? {
+            let path = PathBuf::from(&entry);
+            anyhow::ensure!(
+                !path.is_absolute()
+                    && !path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir),
+                "Unsafe archive entry: {entry}"
+            );
+            anyhow::ensure!(paths.insert(path), "Duplicate archive entry: {entry}");
+        }
+    }
     let output = match backend {
         ArchiveBackend::SevenZip => Command::new("7z")
             .arg("x")
             .arg("-aos")
-            .arg(format!("-o{}", dest_dir.display()))
+            .arg("-spd")
+            .current_dir(dest_dir)
             .arg("--")
-            .arg(archive_path)
+            .arg(archive_path.canonicalize()?)
             .output()
             .context("Failed to execute `7z x`")?,
         ArchiveBackend::Unrar => Command::new("unrar")
@@ -199,7 +238,7 @@ pub fn extract_archive(
             .arg("-o-")
             .arg("--")
             .arg(archive_path)
-            .arg(dest_dir)
+            .arg(format!("{}/", dest_dir.display()))
             .output()
             .context("Failed to execute `unrar x`")?,
     };
@@ -219,6 +258,7 @@ pub fn list_archive_contents(archive_path: &Path) -> Result<Vec<String>> {
     let output = Command::new("7z")
         .arg("l")
         .arg("-slt")
+        .arg("-spd")
         .arg("--")
         .arg(archive_path)
         .output()
@@ -278,9 +318,10 @@ pub fn extract_single_file(
     let output = Command::new("7z")
         .arg("e")
         .arg("-aoa")
-        .arg(format!("-o{}", extract_dir.display()))
+        .current_dir(extract_dir)
+        .arg("-spd")
         .arg("--")
-        .arg(archive_path)
+        .arg(archive_path.canonicalize()?)
         .arg(internal_path)
         .output()
         .context("Failed to execute `7z e`")?;
@@ -295,7 +336,12 @@ pub fn extract_single_file(
     let base = Path::new(internal_path)
         .file_name()
         .ok_or_else(|| anyhow!("Invalid internal path `{internal_path}`"))?;
-    Ok(extract_dir.join(base))
+    let extracted = extract_dir.join(base);
+    anyhow::ensure!(
+        extracted.is_file(),
+        "Missing extracted file: {internal_path}"
+    );
+    Ok(extracted)
 }
 
 /// Create a store-mode (`-mx=0`) single-threaded (`-mmt1`) CBZ archive from `source_dir`.
@@ -308,6 +354,7 @@ pub fn zip_directory_to_cbz(source_dir: &Path, dest_cbz: &Path) -> Result<()> {
         .arg("-tzip")
         .arg("-mx=0")
         .arg("-mmt1")
+        .arg("-spd")
         .arg("--")
         .arg(dest_cbz)
         .arg(source_dir)
@@ -325,7 +372,7 @@ pub fn zip_directory_to_cbz(source_dir: &Path, dest_cbz: &Path) -> Result<()> {
 
 /// Recursively remove empty directories (also removing OS junk like `Thumbs.db` / `desktop.ini` / `.DS_Store`).
 pub fn remove_empty_dirs(folder: &Path, stop_at: Option<&Path>) -> Result<bool> {
-    if !folder.exists() || !folder.is_dir() {
+    if folder.is_symlink() || !folder.is_dir() {
         return Ok(false);
     }
     let mut entries: Vec<PathBuf> = fs::read_dir(folder)?
@@ -333,7 +380,9 @@ pub fn remove_empty_dirs(folder: &Path, stop_at: Option<&Path>) -> Result<bool> 
         .collect();
 
     for entry in &entries {
-        if entry.is_dir() {
+        if entry.is_symlink() {
+            continue;
+        } else if entry.is_dir() {
             let _ = remove_empty_dirs(entry, stop_at);
         } else if is_os_junk(entry) {
             let _ = fs::remove_file(entry);
@@ -385,11 +434,8 @@ pub fn clean_extracted_dir(original_dir: &Path, cfg: &SeriesFolderConfig) -> Res
 
     // Pass 1: remove OS junk and configured deletions
     let mut remaining_files = Vec::new();
-    for entry in WalkDir::new(original_dir)
-        .contents_first(true)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in WalkDir::new(original_dir).contents_first(true) {
+        let entry = entry?;
         let p = entry.path();
         if p == original_dir {
             continue;
@@ -427,13 +473,16 @@ pub fn clean_extracted_dir(original_dir: &Path, cfg: &SeriesFolderConfig) -> Res
     // Pass 2: compute cleaned target paths and detect collisions before mutating
     let mut move_plan: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(remaining_files.len());
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
-    let cleaned_dir = PathBuf::from(remove_junk(
-        &original_dir.to_string_lossy(),
-        &cfg.junk_to_filter,
-    ));
+    let cleaned_dir = original_dir.to_path_buf();
 
     for src in &remaining_files {
-        let cleaned = PathBuf::from(remove_junk(&src.to_string_lossy(), &cfg.junk_to_filter));
+        let relative = src.strip_prefix(original_dir)?;
+        let name = remove_junk(&relative.to_string_lossy(), &cfg.junk_to_filter);
+        anyhow::ensure!(
+            !Path::new(&name).is_absolute() && !name.split('/').any(|c| c == ".."),
+            "Invalid cleaned path"
+        );
+        let cleaned = original_dir.join(name);
         if !seen_targets.insert(cleaned.clone()) {
             return Err(anyhow!(
                 "Failed to clean as two files have the same name after cleaning: `{}` -> `{}`",
@@ -481,63 +530,226 @@ pub fn clean_extracted_dir(original_dir: &Path, cfg: &SeriesFolderConfig) -> Res
     })
 }
 
-/// Convert a single archive (or image directory) into a validated CBZ archive.
+/// Select loose image folders once, without also selecting their embedded archives.
+pub fn find_inputs(root: &Path, direct_target: bool) -> Result<Vec<PathBuf>> {
+    let mut inputs = find_archives(root, ARCHIVE_EXTENSIONS);
+    if root.is_dir() {
+        if direct_target
+            && inputs.is_empty()
+            && list_images(root).iter().any(|p| p.parent() == Some(root))
+        {
+            return Ok(vec![root.to_owned()]);
+        }
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let dir = entry.path();
+            if entry.file_type()?.is_dir()
+                && !is_os_junk(&dir)
+                && !inputs.iter().any(|p| p.starts_with(&dir))
+                && !list_images(&dir).is_empty()
+            {
+                inputs.push(dir);
+            }
+        }
+    }
+    inputs.retain(|p| !p.starts_with(root.join("potentialDupes")));
+    inputs.sort();
+    Ok(inputs)
+}
+
+fn input_state(root: &Path) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root).sort_by_file_name() {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        files.push((entry.into_path(), meta.len(), meta.modified()?));
+    }
+    Ok(files)
+}
+
+fn copy_folder(source: &Path, dest: &Path) -> Result<()> {
+    for entry in WalkDir::new(source) {
+        let entry = entry?;
+        let target = dest.join(entry.path().strip_prefix(source)?);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(target)?;
+        } else {
+            anyhow::ensure!(
+                entry.file_type().is_file(),
+                "Unsupported folder entry: {}",
+                entry.path().display()
+            );
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+// Only split a range if every page belongs to a recognized volume and the range is complete.
+fn volume_dirs(root: &Path, cfg: &SeriesFolderConfig, loose: bool) -> Result<Vec<PathBuf>> {
+    let parse = |path: &Path| {
+        get_file_metadata(
+            &path.file_name().unwrap_or_default().to_string_lossy(),
+            &cfg.file_patterns,
+            &cfg.split_authors_by,
+            &cfg.sub_chapter_keywords,
+        )
+    };
+    let parent = parse(root);
+    if parent.volume_range.is_none() && (!loose || parent.volume_number.is_some()) {
+        return Ok(vec![]);
+    }
+    let mut numbers = HashSet::new();
+    let mut dirs = Vec::new();
+    for entry in WalkDir::new(root).min_depth(1) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() || dirs.iter().any(|d: &PathBuf| entry.path().starts_with(d))
+        {
+            continue;
+        }
+        let meta = parse(entry.path());
+        if let Some(n) = meta.volume_number {
+            if meta.volume_range.is_none() && !list_images(entry.path()).is_empty() {
+                numbers.insert(n);
+                dirs.push(entry.into_path());
+            }
+        }
+    }
+    if let Some(range) = parent.volume_range {
+        let min = range[0].volume_number;
+        let max = range.last().unwrap().volume_number;
+        if numbers.len() as u64 != u64::from(max - min) + 1
+            || !numbers.iter().all(|n| (min..=max).contains(n))
+        {
+            return Ok(vec![]);
+        }
+    }
+    if dirs.is_empty()
+        || list_images(root)
+            .iter()
+            .any(|img| !dirs.iter().any(|d| img.starts_with(d)))
+    {
+        return Ok(vec![]);
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+/// Work on a disposable copy. Publish the complete output before removing the original.
 pub fn convert_to_cbz(
     archive_path: &Path,
     cfg: &SeriesFolderConfig,
     validate_images: bool,
 ) -> Result<Vec<PathBuf>> {
-    let orig_str = archive_path.to_string_lossy().into_owned();
-    let clean_str = remove_junk(&orig_str, &cfg.junk_to_filter);
-    let clean_pd = get_path_data(&clean_str);
-    let target_cbz = PathBuf::from(format!("{}/{}.cbz", clean_pd.dir, clean_pd.file_name));
+    convert_inner(archive_path, cfg, validate_images, 0)
+}
 
-    let work_dir = if archive_path.is_dir() {
-        archive_path.to_path_buf()
+fn convert_inner(
+    source: &Path,
+    cfg: &SeriesFolderConfig,
+    validate: bool,
+    depth: usize,
+) -> Result<Vec<PathBuf>> {
+    anyhow::ensure!(depth < 24, "Archive nesting limit exceeded");
+    anyhow::ensure!(!source.is_symlink(), "Cannot convert a symbolic link");
+    let parent = source.parent().context("Missing input parent")?;
+    let loose = source.is_dir();
+    let name = if loose {
+        source.file_name()
     } else {
-        let backend = validate_archive(archive_path)?;
-        let extract_dir = PathBuf::from(format!("{}/{}", clean_pd.dir, clean_pd.file_name));
-        info!("Extracting `{}` -> `{}`", archive_path.display(), extract_dir.display());
-        extract_archive(archive_path, &extract_dir, backend)?;
-        extract_dir
-    };
-
-    let clean_res = clean_extracted_dir(&work_dir, cfg)?;
-    let nested = find_archives(&clean_res.cleaned_dir, ARCHIVE_EXTENSIONS);
+        source.file_stem()
+    }
+    .context("Missing input name")?;
+    let cleaned = remove_junk(
+        &format!("{}.cbz", name.to_string_lossy()),
+        &cfg.junk_to_filter,
+    );
+    let stem = get_path_data(&cleaned).file_name;
+    anyhow::ensure!(
+        !stem.is_empty() && stem != "." && stem != "..",
+        "Invalid input name"
+    );
+    let tmp = tempfile::Builder::new()
+        .prefix(".comiceater-")
+        .tempdir_in(parent)?;
+    let work = tmp.path().join(clamp_filename_bytes(&stem, ""));
+    let original_state = input_state(source)?;
+    if loose {
+        copy_folder(source, &work)?;
+    } else {
+        extract_archive(source, &work, validate_archive(source)?)?;
+    }
+    clean_extracted_dir(&work, cfg)?;
+    let nested = find_archives(&work, ARCHIVE_EXTENSIONS);
+    let mut outputs = Vec::new();
     if !nested.is_empty() {
-        info!(
-            "Found {} nested archives inside `{}`",
-            nested.len(),
-            archive_path.display()
-        );
-        let mut produced = Vec::new();
         for child in nested {
-            let child_outputs = convert_to_cbz(&child, cfg, validate_images)?;
-            produced.extend(child_outputs);
+            outputs.extend(convert_inner(&child, cfg, validate, depth + 1)?);
         }
-        if archive_path.is_file() {
-            fs::remove_file(archive_path)?;
+    } else {
+        if validate {
+            validate_image_dir(&work)?;
         }
-        let _ = remove_empty_dirs(&clean_res.cleaned_dir, None);
-        return Ok(produced);
+        crate::image_ops::enhance_images(&work, cfg)?;
+        if cfg.convert_to_webp {
+            convert_avif_to_webp(&work)?;
+        }
+        if validate
+            && (cfg.convert_to_webp || cfg.trim_white_space || cfg.split_pages || cfg.upscale)
+        {
+            validate_image_dir(&work)?;
+        }
+        for dir in volume_dirs(&work, cfg, loose)? {
+            let name = dir.file_name().unwrap().to_string_lossy();
+            let target = dir.with_file_name(clamp_filename_bytes(&name, ".cbz"));
+            anyhow::ensure!(!target.try_exists()?, "Volume destination exists");
+            zip_directory_to_cbz(&dir, &target)?;
+            validate_archive(&target)?;
+            fs::remove_dir_all(dir)?;
+            outputs.push(target);
+        }
     }
-
-    if validate_images {
-        validate_image_dir(&clean_res.cleaned_dir)?;
+    if outputs.is_empty() {
+        let target = parent.join(clamp_filename_bytes(&stem, ".cbz"));
+        let output = tempfile::tempdir_in(tmp.path())?;
+        let staged = output.path().join("result.cbz");
+        // A previous conversion already wrapped the pages in the named folder.
+        let wrapper = work.join(work.file_name().unwrap());
+        let contents = if wrapper.is_dir() && fs::read_dir(&work)?.count() == 1 {
+            &wrapper
+        } else {
+            &work
+        };
+        zip_directory_to_cbz(contents, &staged)?;
+        validate_archive(&staged)?;
+        anyhow::ensure!(
+            input_state(source)? == original_state,
+            "Input changed during conversion"
+        );
+        move_file(&staged, &target, source == target)?;
+        outputs.push(target);
+    } else {
+        let target = parent.join(work.file_name().unwrap());
+        for path in &mut outputs {
+            *path = target.join(path.strip_prefix(&work)?);
+        }
+        anyhow::ensure!(
+            input_state(source)? == original_state,
+            "Input changed during conversion"
+        );
+        // For a loose pack the published directory may have the same name as the input.
+        if target == source {
+            // Exchange the directories atomically. Dropping the staging directory
+            // then removes the original, with no interval where the input is absent.
+            renameat_with(CWD, &work, CWD, source, RenameFlags::EXCHANGE)?;
+            return Ok(outputs);
+        }
+        move_file(&work, &target, false)?;
     }
-    if cfg.convert_to_webp {
-        convert_avif_to_webp(&clean_res.cleaned_dir)?;
+    if loose {
+        fs::remove_dir_all(source)?;
+    } else if !outputs.iter().any(|out| out == source) {
+        fs::remove_file(source)?;
     }
-
-    // If source was already a `.cbz` at the exact same target path, replace atomically via temp file
-    let tmp_cbz = target_cbz.with_extension("cbz.tmp");
-    zip_directory_to_cbz(&clean_res.cleaned_dir, &tmp_cbz)?;
-    validate_archive(&tmp_cbz)?;
-
-    if archive_path.is_file() && archive_path != target_cbz {
-        fs::remove_file(archive_path)?;
-    }
-    move_file(&tmp_cbz, &target_cbz, true)?;
-    fs::remove_dir_all(&clean_res.cleaned_dir)?;
-    Ok(vec![target_cbz])
+    Ok(outputs)
 }

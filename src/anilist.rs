@@ -174,9 +174,11 @@ impl AnilistClient {
                 let Some(name_obj) = edge.node.and_then(|n| n.name) else {
                     continue;
                 };
-                let Some(chosen_name) =
-                    prefer_native(name_obj.native.as_deref(), name_obj.full.as_deref(), language_iso)
-                else {
+                let Some(chosen_name) = prefer_native(
+                    name_obj.native.as_deref(),
+                    name_obj.full.as_deref(),
+                    language_iso,
+                ) else {
                     continue;
                 };
                 match role.as_str() {

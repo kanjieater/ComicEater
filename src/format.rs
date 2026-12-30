@@ -4,7 +4,7 @@ use crate::utils::{
 };
 use anyhow::{anyhow, Result};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
@@ -41,7 +41,7 @@ pub fn format_volume_range(range: &[VolumeEntry], zero_pad_width: Option<usize>)
 }
 
 /// Convert full-width ASCII (`\u{FF01}`..=`\u{FF5E}`) and NFKC equivalents, then NFC-normalize
-/// so macOS NFD combining dakuten/handakuten (e.g. `かぐや`, `おやすみプンプン`) match cleanly.
+/// so macOS NFD combining dakuten/handakuten match cleanly.
 pub fn convert_from_half_full_width(input: &str) -> String {
     let nfkc: String = input.nfkc().collect();
     let mapped: String = nfkc
@@ -73,9 +73,7 @@ pub fn clean_file_path(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     for (i, &ch) in chars.iter().enumerate() {
         if ch == '_' {
-            if i == 0 {
-                out.push_str("00000");
-            } else if chars[i - 1] == '/' {
+            if i == 0 || chars[i - 1] == '/' {
                 out.push_str("00000");
             } else {
                 out.push(' ');
@@ -147,16 +145,15 @@ pub fn remove_junk(input: &str, junk_to_filter: &[String]) -> String {
 pub fn apply_template(template: &str, data: &HashMap<String, String>) -> Option<String> {
     static TPL_RE: OnceLock<Regex> = OnceLock::new();
     let re = TPL_RE.get_or_init(|| Regex::new(r"\{\{(.*?)\}\}").unwrap());
-    let mut keys = HashSet::new();
+    let mut output = String::new();
+    let mut end = 0;
     for cap in re.captures_iter(template) {
-        keys.insert(cap[1].to_string());
+        let token = cap.get(0)?;
+        output.push_str(&template[end..token.start()]);
+        output.push_str(data.get(&cap[1])?);
+        end = token.end();
     }
-    let mut output = template.to_string();
-    for key in &keys {
-        let val = data.get(key)?;
-        let token = format!("{{{{{key}}}}}");
-        output = output.replace(&token, val);
-    }
+    output.push_str(&template[end..]);
     Some(output)
 }
 
@@ -202,10 +199,26 @@ pub fn build_file_template_vars(
         vars.insert("publishYear".to_string(), py.to_string());
     }
     if !meta.authors.is_empty() {
-        vars.insert("authors".to_string(), join_by(&meta.authors, join_authors_by));
+        vars.insert(
+            "authors".to_string(),
+            join_by(&meta.authors, join_authors_by),
+        );
     }
     if let Some(ref p) = meta.publisher {
         vars.insert("publisher".to_string(), p.clone());
+    }
+    for (key, value) in [
+        ("publishMonth", meta.publish_month),
+        ("publishDay", meta.publish_day),
+    ] {
+        if let Some(number) = value {
+            vars.insert(key.into(), number.to_string());
+        }
+    }
+    for (key, value) in &mut vars {
+        if key != "seriesRoot" {
+            *value = value.replace(['/', '\\'], "・");
+        }
     }
     vars
 }
@@ -233,7 +246,10 @@ pub fn get_output_file_path(
         format!("-{}", enhancements.join("-"))
     };
     let raw_full = format!("{base}{enh}{}", pd.ext);
-    // Clamp only the filename component to <= 255 bytes to prevent ENAMETOOLONG
+    anyhow::ensure!(
+        !raw_full.split('/').any(|part| part == ".."),
+        "Parent directory in output path"
+    );
     let out_pd = get_path_data(&raw_full);
     let safe_name = clamp_filename_bytes(&out_pd.file_name, &out_pd.ext);
     if out_pd.dir == "." {
@@ -241,6 +257,12 @@ pub fn get_output_file_path(
     } else if out_pd.dir == "/" {
         Ok(format!("/{safe_name}"))
     } else {
-        Ok(format!("{}/{safe_name}", out_pd.dir.trim_end_matches('/')))
+        let dir = out_pd
+            .dir
+            .split('/')
+            .map(|name| clamp_filename_bytes(name, ""))
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok(format!("{}/{safe_name}", dir.trim_end_matches('/')))
     }
 }

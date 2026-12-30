@@ -6,7 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_FILENAME_BYTES: usize = 255;
 
-/// Normalize backslashes, WSL drive letters (e.g. `C:\Comics\...` -> `/mnt/c/Comics/...`),
+/// Normalize backslashes, WSL drive letters,
 /// and collapse accidental duplicate slashes `//`.
 pub fn get_clean_path(arg_path: &str) -> String {
     if arg_path.is_empty() {
@@ -101,7 +101,11 @@ pub fn is_japanese(s: &str) -> bool {
     re.is_match(s)
 }
 
-pub fn prefer_native(preferred: Option<&str>, second: Option<&str>, language: &str) -> Option<String> {
+pub fn prefer_native(
+    preferred: Option<&str>,
+    second: Option<&str>,
+    language: &str,
+) -> Option<String> {
     match (preferred, second) {
         (None, None) => None,
         (None, Some(s)) => Some(s.to_string()),
@@ -172,7 +176,7 @@ pub fn clamp_filename_bytes(file_name: &str, ext: &str) -> String {
     format!("{}{ellipsis}{ext}", file_name[..end].trim_end())
 }
 
-/// Normalize a path string to Unicode NFC (fixes macOS NFD dakuten/handakuten like `かぐや` / `プンプン`).
+/// Normalize a path string to Unicode NFC (fixes macOS NFD dakuten/handakuten in filenames).
 pub fn normalize_nfc(input: &str) -> String {
     input.nfc().collect()
 }

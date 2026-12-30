@@ -164,8 +164,23 @@ pub fn sanitize_volumes(volume: &str) -> Result<(u32, Option<String>, Option<Vec
     let re = VOL_RE.get_or_init(|| FancyRegex::new(r"(?i)\d+(?:[a-z](?![a-z]))?").unwrap());
 
     let mut entries = Vec::new();
+    let mut end = 0;
     for m in re.find_iter(volume) {
-        let token = m?.as_str();
+        let m = m?;
+        let gap = volume[end..m.start()].trim();
+        if end > 0 && !matches!(gap, "-" | "–" | "—" | "~" | "〜" | "～" | "ー" | "to") {
+            break;
+        }
+        if end == 0
+            && !matches!(
+                gap.to_ascii_lowercase().as_str(),
+                "" | "v" | "vol" | "vol." | "第" | "(" | "[" | "no." | "no" | "#" | "c"
+            )
+        {
+            anyhow::bail!("Invalid volume prefix");
+        }
+        end = m.end();
+        let token = m.as_str();
         let last = token.chars().last().unwrap();
         if last.is_ascii_alphabetic() {
             let num: u32 = token[..token.len() - 1].parse()?;
@@ -232,11 +247,12 @@ pub fn map_glob_to_regex_str(s: &str) -> String {
     format!("^{r}$")
 }
 
-pub fn extract_template_keys(pattern: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
+type TemplateKeys = (Vec<(String, String)>, Vec<String>);
+pub fn extract_template_keys(pattern: &str) -> Result<TemplateKeys> {
     static TPL_RE: OnceLock<Regex> = OnceLock::new();
     static GROUP_RE: OnceLock<Regex> = OnceLock::new();
     let matches: Vec<(String, String)> = if pattern.starts_with(REGEX_HEADER) {
-        let re = GROUP_RE.get_or_init(|| Regex::new(r"\(\?<([^>]+)>").unwrap());
+        let re = GROUP_RE.get_or_init(|| Regex::new(r"\(\?<([A-Za-z_][A-Za-z_0-9]*)>").unwrap());
         re.captures_iter(pattern)
             .map(|c| (c[0].to_string(), c[1].to_string()))
             .collect()
@@ -250,9 +266,8 @@ pub fn extract_template_keys(pattern: &str) -> Result<(Vec<(String, String)>, Ve
     let mut seen = HashSet::new();
     let mut unique = Vec::new();
     for (_, k) in &matches {
-        if seen.insert(k.clone()) {
-            unique.push(k.clone());
-        }
+        anyhow::ensure!(seen.insert(k.clone()), "Duplicate capture group: {k}");
+        unique.push(k.clone());
     }
     if unique.is_empty() {
         return Err(anyhow!("No template keys were found in `{pattern}`"));
@@ -263,8 +278,8 @@ pub fn extract_template_keys(pattern: &str) -> Result<(Vec<(String, String)>, Ve
 pub fn compile_pattern(pattern: &str) -> Result<(FancyRegex, Vec<String>)> {
     let (all_matches, unique_keys) = extract_template_keys(pattern)?;
     if let Some(raw_re) = pattern.strip_prefix(REGEX_HEADER) {
-        let compiled = FancyRegex::new(raw_re)
-            .map_err(|e| anyhow!("Invalid custom regex `{raw_re}`: {e}"))?;
+        let compiled =
+            FancyRegex::new(raw_re).map_err(|e| anyhow!("Invalid custom regex `{raw_re}`: {e}"))?;
         return Ok((compiled, unique_keys));
     }
 
@@ -281,7 +296,10 @@ pub fn compile_pattern(pattern: &str) -> Result<(FancyRegex, Vec<String>)> {
             regex::escape(key)
         ))
         .unwrap();
-        let capture_style = if let Some(cap) = bridge_re.captures(&reg_str) {
+        let capture_style = if key == "publishYear" {
+            // A greedy year would consume the first issue of a double issue.
+            "[0-9]{4}".to_string()
+        } else if let Some(cap) = bridge_re.captures(&reg_str) {
             let bridge = &cap["bridge"];
             if bridge.contains(' ') {
                 // Escape `]` and `\` inside character class
@@ -346,6 +364,8 @@ fn sanitize_groups(
             "publishYear" => {
                 meta.publish_year = Some(sanitize_number(value)?);
             }
+            "publishMonth" => meta.publish_month = Some(sanitize_number(value)?),
+            "publishDay" => meta.publish_day = Some(sanitize_number(value)?),
             "publisher" => {
                 let s = sanitize_text(value);
                 if !s.is_empty() {
@@ -394,6 +414,43 @@ pub fn get_file_metadata(
         }
     }
 
+    // A broad date/author template can absorb a terminal "(2)" or "!2"
+    // into the title. Only split explicit suffixes, never digits inside a title.
+    if !content_meta.authors.is_empty() && content_meta.volume_number.is_none() {
+        static SUFFIX: OnceLock<Regex> = OnceLock::new();
+        let suffix = SUFFIX
+            .get_or_init(|| Regex::new(r"^(?:(.+?)\s*\(([0-9]+)\)|(.+[!?])([0-9]+))$").unwrap());
+        if let Some(caps) = content_meta
+            .series_name
+            .as_deref()
+            .and_then(|name| suffix.captures(name))
+        {
+            let (title, number) = if caps.get(1).is_some() {
+                (&caps[1], &caps[2])
+            } else {
+                (&caps[3], &caps[4])
+            };
+            if let Ok(n) = number.parse() {
+                content_meta.volume_number = Some(n);
+                content_meta.series_name = Some(title.trim().to_owned());
+            }
+        }
+    }
+    // Some patterns capture chapter suffixes in notes or the volume itself.
+    static CHAPTER: OnceLock<Regex> = OnceLock::new();
+    let chapter = CHAPTER.get_or_init(|| {
+        Regex::new(r"第([0-9]+)(?:[.]([0-9]+)[話回]|[話回]-?([0-9]+)|[話回])").unwrap()
+    });
+    if let Some(caps) = chapter.captures(archive_path.split('/').next().unwrap_or_default()) {
+        if let Ok(n) = caps[1].parse::<u32>() {
+            if content_meta.volume_number.is_none_or(|v| v == n) {
+                content_meta.volume_number = Some(n);
+                if let Some(sub) = caps.get(2).or_else(|| caps.get(3)) {
+                    content_meta.sub_chapter = sub.as_str().parse().ok();
+                }
+            }
+        }
+    }
     if let Some(sub) = get_sub_chapter_from_keywords(sub_chapter_keywords, archive_path) {
         content_meta.sub_chapter = Some(sub);
     }
@@ -458,8 +515,7 @@ pub fn map_series(
         }
     }
 
-    // Sort candidate aliases longest-first so more specific names (e.g. `good! アフタヌーン` vs `アフタヌーン`,
-    // `週刊少年チャンピオン` vs `少年チャンピオン`) win deterministically.
+    // Prefer the most specific alias when names overlap.
     let mut candidates: Vec<(&String, &String)> = Vec::new();
     for (desired, aliases) in mapping {
         for alias in aliases {
@@ -496,7 +552,9 @@ pub fn get_local_metadata(
 ) -> Result<ContentMetaData> {
     let pd = crate::utils::get_path_data(cleaned_archive_path);
     let dir_with_slash = format!("{}/", pd.dir.trim_end_matches('/'));
-    let relative_folder = dir_with_slash.replacen(root_path, "", 1);
+    let relative_folder = dir_with_slash
+        .strip_prefix(root_path)
+        .unwrap_or(&dir_with_slash);
     let relative_folder = relative_folder.trim_start_matches('/');
 
     let folder_meta = if !relative_folder.is_empty() {
@@ -527,6 +585,7 @@ pub fn get_local_metadata(
 
     if file_meta.volume_number.is_some() {
         combined.volume_number = file_meta.volume_number;
+        combined.volume_variant = file_meta.volume_variant.clone();
     }
     if combined.series_name.is_some() {
         combined.series_name = prefer_native(
