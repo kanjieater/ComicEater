@@ -1,4 +1,6 @@
-use crate::archive::{extract_single_file, find_archives, list_archive_contents, ARCHIVE_EXTENSIONS};
+use crate::archive::{
+    extract_single_file, find_archives, list_archive_contents, ARCHIVE_EXTENSIONS,
+};
 use crate::config::KomgaConfig;
 use crate::image_ops::{censor_cover_image, SUPPORTED_IMAGE_EXTENSIONS};
 use crate::utils::get_clean_path;
@@ -94,7 +96,11 @@ impl KomgaClient {
             .await
             .with_context(|| format!("Komga POST {url} failed"))?;
         if !resp.status().is_success() {
-            return Err(anyhow!("Komga scan `{}` returned HTTP {}", lib.name, resp.status()));
+            return Err(anyhow!(
+                "Komga scan `{}` returned HTTP {}",
+                lib.name,
+                resp.status()
+            ));
         }
         Ok(())
     }
@@ -125,7 +131,10 @@ impl KomgaClient {
         };
         let series_url = format!("{}/api/v1/series", self.base_url);
         let books_url = format!("{}/api/v1/books", self.base_url);
-        let query = [("search", format!("tag:{censor_tag}")), ("size", "1000".to_string())];
+        let query = [
+            ("search", format!("tag:{censor_tag}")),
+            ("size", "1000".to_string()),
+        ];
 
         let series_resp: PagedResponse<KomgaTaggedItem> = self
             .http
@@ -155,6 +164,14 @@ impl KomgaClient {
             .into_iter()
             .chain(books_resp.content.into_iter())
         {
+            if !item
+                .metadata
+                .tags
+                .iter()
+                .any(|tag| tag == censor_tag || tag.starts_with(&format!("{censor_tag}-")))
+            {
+                continue;
+            }
             let offset = parse_cover_offset(&item.metadata.tags, censor_tag);
             let clean = PathBuf::from(get_clean_path(&item.url));
             let archives = if clean.is_file() {
@@ -166,7 +183,10 @@ impl KomgaClient {
             };
             for archive in archives {
                 let sidecar = archive.with_extension("png");
-                if sidecar.exists() {
+                if SUPPORTED_IMAGE_EXTENSIONS
+                    .iter()
+                    .any(|ext| archive.with_extension(ext).exists())
+                {
                     continue;
                 }
                 match extract_and_censor_cover(&archive, offset, tmp_root, &sidecar) {
@@ -193,7 +213,7 @@ pub fn parse_cover_offset(tags: &[String], censor_tag: &str) -> usize {
     0
 }
 
-fn extract_and_censor_cover(
+pub fn extract_and_censor_cover(
     archive: &Path,
     offset: usize,
     tmp_root: &Path,
@@ -217,16 +237,34 @@ fn extract_and_censor_cover(
     let idx = offset.saturating_sub(1);
     let chosen = supported
         .get(idx)
-        .or_else(|| supported.first())
         .ok_or_else(|| anyhow!("No supported cover image in `{}`", archive.display()))?;
 
-    let tmp_dir = tmp_root.join(format!("cover-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
-    let extracted = extract_single_file(archive, chosen, &tmp_dir)?;
+    std::fs::create_dir_all(tmp_root)?;
+    let tmp_dir = tempfile::tempdir_in(tmp_root)?;
+    let extracted = extract_single_file(archive, chosen, tmp_dir.path())?;
+    let output = tmp_dir.path().join("rendered");
+    std::fs::create_dir(&output)?;
+    // ImageMagick also expands wildcard characters in input paths.
+    let page = output
+        .join("page")
+        .with_extension(extracted.extension().unwrap_or_default());
+    std::fs::rename(&extracted, &page)?;
+    let staged = output.join("sidecar.png");
     if offset == 0 {
-        censor_cover_image(&extracted, dest_png)?;
+        censor_cover_image(&page, &staged)?;
     } else {
-        crate::archive::move_file(&extracted, dest_png, true)?;
+        let status = std::process::Command::new("convert")
+            .arg(&page)
+            .arg("-auto-orient")
+            .arg(&staged)
+            .output()?;
+        anyhow::ensure!(
+            status.status.success(),
+            "Failed to convert cover {chosen} to PNG: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    crate::image_ops::validate_image(&staged)?;
+    crate::archive::move_file(&staged, dest_png, false)?;
     Ok(())
 }

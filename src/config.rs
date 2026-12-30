@@ -2,6 +2,7 @@ use crate::series_finder::validate_pattern;
 use crate::utils::{get_clean_path, get_local_date};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_yaml::{Mapping, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -48,42 +49,18 @@ pub struct ContentMetaDefaults {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DefaultSeriesFolderSettings {
-    #[serde(default)]
-    pub title_naming_conventions: Vec<String>,
-    #[serde(default)]
-    pub output_naming_conventions: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefaultsConfig {
-    #[serde(default)]
-    pub series_folders: DefaultSeriesFolderSettings,
+pub struct RawSeriesFolderConfig {
     #[serde(default)]
     pub content_meta_data: ContentMetaDefaults,
     #[serde(default)]
-    pub files_to_allow: Vec<String>,
+    pub upscale: bool,
     #[serde(default)]
-    pub files_to_delete: Option<Vec<String>>,
+    pub split_pages: bool,
     #[serde(default)]
-    pub files_to_delete_with_extensions: Vec<String>,
+    pub trim_white_space: bool,
+    pub cover_query: Option<String>,
     #[serde(default)]
-    pub junk_to_filter: Vec<String>,
-    pub volume_number_zero_padding: Option<usize>,
-    pub issue_number_zero_padding: Option<usize>,
-    #[serde(default)]
-    pub split_authors_by: Vec<String>,
-    pub join_authors_by: Option<String>,
-    pub convert_to_webp: Option<bool>,
-    #[serde(default)]
-    pub sub_chapter_keywords: HashMap<String, Vec<String>>,
-    pub komga: Option<KomgaConfig>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RawSeriesFolderConfig {
+    pub no_cover_validate: bool,
     pub series_root: String,
     #[serde(default)]
     pub queue_folders: Vec<String>,
@@ -115,16 +92,16 @@ pub struct RawSeriesFolderConfig {
     #[serde(default)]
     pub files_to_delete_with_extensions: Vec<String>,
     #[serde(default)]
-    pub sub_chapter_keywords: HashMap<String, Vec<String>>,
+    pub sub_chapter_keywords: HashMap<Value, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawConfigFile {
     #[serde(default)]
-    pub series_folders: Vec<RawSeriesFolderConfig>,
+    pub series_folders: Vec<Mapping>,
     #[serde(default)]
-    pub defaults: DefaultsConfig,
+    pub defaults: Mapping,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -190,13 +167,21 @@ pub struct ResolvedConfig {
     pub cover_path: Option<String>,
 }
 
-fn concat_unique(mut base: Vec<String>, extra: Vec<String>) -> Vec<String> {
-    for item in extra {
-        if !base.contains(&item) {
-            base.push(item);
+// Match the original deep merge. Folder patterns are tried first, followed by
+// defaults.seriesFolders and defaults. Later scalar settings override earlier ones.
+fn merge_settings(settings: &mut Mapping, defaults: &Mapping) {
+    for (key, value) in defaults {
+        match (settings.get_mut(key), value) {
+            (_, Value::Null) => (),
+            (Some(Value::Mapping(base)), Value::Mapping(extra)) => merge_settings(base, extra),
+            (Some(Value::Sequence(base)), Value::Sequence(extra)) => {
+                base.extend(extra.iter().cloned())
+            }
+            _ => {
+                settings.insert(key.clone(), value.clone());
+            }
         }
     }
-    base
 }
 
 impl ResolvedConfig {
@@ -207,23 +192,38 @@ impl ResolvedConfig {
         Self::from_yaml_str(&content, &clean_path, overrides)
     }
 
-    pub fn from_yaml_str(
-        yaml: &str,
-        config_file: &str,
-        overrides: &CliOverrides,
-    ) -> Result<Self> {
+    pub fn from_yaml_str(yaml: &str, config_file: &str, overrides: &CliOverrides) -> Result<Self> {
         let raw: RawConfigFile =
             serde_yaml::from_str(yaml).context("Failed to parse ComicEater YAML config")?;
         if raw.series_folders.is_empty() {
             anyhow::bail!("Config must define at least one entry in `seriesFolders`");
         }
 
-        let defaults = &raw.defaults;
+        let mut defaults = raw.defaults;
+        let shared: Mapping = defaults
+            .remove("seriesFolders")
+            .map(serde_yaml::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let komga: Option<KomgaConfig> = defaults
+            .remove("komga")
+            .map(serde_yaml::from_value)
+            .transpose()?;
         let run_stamp = get_local_date(true);
         let mut series_folders = Vec::with_capacity(raw.series_folders.len());
         let mut queue_folders = Vec::new();
 
-        for raw_sf in raw.series_folders {
+        let mut used_maintenance = std::collections::HashSet::new();
+        for mut settings in raw.series_folders {
+            settings.retain(|_, v| !v.is_null());
+            merge_settings(&mut settings, &shared);
+            merge_settings(&mut settings, &defaults);
+            let raw_sf: RawSeriesFolderConfig = serde_yaml::from_value(Value::Mapping(settings))?;
+            anyhow::ensure!(
+                !raw_sf.series_root.trim().is_empty()
+                    && raw_sf.queue_folders.iter().all(|q| !q.trim().is_empty()),
+                "Empty seriesRoot or queue path"
+            );
             let mut series_root = get_clean_path(&raw_sf.series_root);
             if !series_root.ends_with('/') {
                 series_root.push('/');
@@ -246,41 +246,15 @@ impl ResolvedConfig {
                 })
                 .collect();
 
-            let title_naming_conventions = concat_unique(
-                raw_sf.title_naming_conventions,
-                defaults.series_folders.title_naming_conventions.clone(),
-            );
-            let output_naming_conventions = concat_unique(
-                raw_sf.output_naming_conventions,
-                defaults.series_folders.output_naming_conventions.clone(),
-            );
-            let split_authors_by = concat_unique(
-                raw_sf.split_authors_by,
-                defaults.split_authors_by.clone(),
-            );
-            let junk_to_filter =
-                concat_unique(raw_sf.junk_to_filter, defaults.junk_to_filter.clone());
-            let files_to_allow =
-                concat_unique(raw_sf.files_to_allow, defaults.files_to_allow.clone());
-            let files_to_delete = concat_unique(
-                raw_sf.files_to_delete,
-                defaults.files_to_delete.clone().unwrap_or_default(),
-            );
-            let files_to_delete_with_extensions = concat_unique(
-                raw_sf.files_to_delete_with_extensions,
-                defaults.files_to_delete_with_extensions.clone(),
-            );
-
-            let mut sub_chapter_keywords: HashMap<u32, Vec<String>> = HashMap::new();
-            for (k, v) in &defaults.sub_chapter_keywords {
-                if let Ok(num) = k.parse::<u32>() {
-                    sub_chapter_keywords.insert(num, v.clone());
-                }
-            }
-            for (k, v) in &raw_sf.sub_chapter_keywords {
-                if let Ok(num) = k.parse::<u32>() {
-                    sub_chapter_keywords.insert(num, v.clone());
-                }
+            let mut sub_chapter_keywords = HashMap::new();
+            for (key, words) in raw_sf.sub_chapter_keywords {
+                let number = match key {
+                    Value::String(text) => {
+                        text.parse().context("Invalid subChapterKeywords key")?
+                    }
+                    other => serde_yaml::from_value::<u32>(other)?,
+                };
+                sub_chapter_keywords.insert(number, words);
             }
 
             let series_mapping: HashMap<String, Vec<String>> = raw_sf
@@ -295,58 +269,53 @@ impl ResolvedConfig {
                 maintenance_root: maintenance_root.clone(),
                 folder_patterns: raw_sf.folder_patterns,
                 file_patterns: raw_sf.file_patterns,
-                title_naming_conventions,
-                output_naming_conventions,
-                split_authors_by,
-                join_authors_by: raw_sf
-                    .join_authors_by
-                    .or_else(|| defaults.join_authors_by.clone())
-                    .unwrap_or_else(|| "・".to_string()),
+                title_naming_conventions: raw_sf.title_naming_conventions,
+                output_naming_conventions: raw_sf.output_naming_conventions,
+                split_authors_by: raw_sf.split_authors_by,
+                join_authors_by: raw_sf.join_authors_by.unwrap_or_else(|| "・".to_string()),
                 should_download_cover: overrides
                     .should_download_cover
                     .or(raw_sf.should_download_cover)
                     .unwrap_or(false),
                 offline: overrides.offline.or(raw_sf.offline).unwrap_or(false),
-                convert_to_webp: raw_sf
-                    .convert_to_webp
-                    .or(defaults.convert_to_webp)
-                    .unwrap_or(false),
-                volume_number_zero_padding: raw_sf
-                    .volume_number_zero_padding
-                    .or(defaults.volume_number_zero_padding)
-                    .unwrap_or(2),
-                issue_number_zero_padding: raw_sf
-                    .issue_number_zero_padding
-                    .or(defaults.issue_number_zero_padding)
-                    .unwrap_or(2),
+                convert_to_webp: raw_sf.convert_to_webp.unwrap_or(false),
+                volume_number_zero_padding: raw_sf.volume_number_zero_padding.unwrap_or(2),
+                issue_number_zero_padding: raw_sf.issue_number_zero_padding.unwrap_or(2),
                 series_mapping,
-                junk_to_filter,
-                files_to_allow,
-                files_to_delete,
-                files_to_delete_with_extensions,
+                junk_to_filter: raw_sf.junk_to_filter,
+                files_to_allow: raw_sf.files_to_allow,
+                files_to_delete: raw_sf.files_to_delete,
+                files_to_delete_with_extensions: raw_sf.files_to_delete_with_extensions,
                 sub_chapter_keywords,
-                language_iso: defaults
+                language_iso: raw_sf
                     .content_meta_data
                     .language_iso
                     .clone()
                     .unwrap_or_else(|| "ja".to_string()),
-                manga: defaults
+                manga: raw_sf
                     .content_meta_data
                     .manga
                     .clone()
                     .unwrap_or_else(|| "YesAndRightToLeft".to_string()),
-                upscale: overrides.upscale,
-                trim_white_space: overrides.trim_white_space,
-                split_pages: overrides.split_pages,
-                cover_query: overrides.cover_query.clone(),
-                no_cover_validate: overrides.no_cover_validate,
+                upscale: overrides.upscale || raw_sf.upscale,
+                trim_white_space: overrides.trim_white_space || raw_sf.trim_white_space,
+                split_pages: overrides.split_pages || raw_sf.split_pages,
+                cover_query: overrides.cover_query.clone().or(raw_sf.cover_query),
+                no_cover_validate: overrides.no_cover_validate || raw_sf.no_cover_validate,
             };
 
             for q in q_paths {
                 let m_folder = if maintenance_root.is_empty() {
                     q.clone()
                 } else {
-                    format!("{}/{run_stamp}/", maintenance_root.trim_end_matches('/'))
+                    let base = format!("{}/{run_stamp}", maintenance_root.trim_end_matches('/'));
+                    let mut path = format!("{base}/");
+                    let mut index = 1;
+                    while !used_maintenance.insert(path.clone()) {
+                        path = format!("{base}-{index}/");
+                        index += 1;
+                    }
+                    path
                 };
                 queue_folders.push(QueueFolderConfig {
                     queue_path: q,
@@ -358,18 +327,25 @@ impl ResolvedConfig {
             series_folders.push(sf);
         }
 
-        let komga = defaults.komga.clone().map(|mut k| {
-            if let Some(ref url) = overrides.komga_base_url {
-                k.base_url = Some(url.clone());
-            }
-            if let Some(ref user) = overrides.komga_username {
-                k.username = Some(user.clone());
-            }
-            if let Some(ref pass) = overrides.komga_password {
-                k.password = Some(pass.clone());
-            }
-            k
-        });
+        let komga = komga
+            .or_else(|| {
+                overrides.komga_base_url.as_ref().map(|_| KomgaConfig {
+                    timeout_secs: default_komga_timeout_secs(),
+                    ..Default::default()
+                })
+            })
+            .map(|mut k| {
+                if let Some(ref url) = overrides.komga_base_url {
+                    k.base_url = Some(url.clone());
+                }
+                if let Some(ref user) = overrides.komga_username {
+                    k.username = Some(user.clone());
+                }
+                if let Some(ref pass) = overrides.komga_password {
+                    k.password = Some(pass.clone());
+                }
+                k
+            });
 
         let resolved = Self {
             config_file: config_file.to_string(),
@@ -386,6 +362,11 @@ impl ResolvedConfig {
         let mut errors = Vec::new();
         for (idx, sf) in self.series_folders.iter().enumerate() {
             for pat in &sf.folder_patterns {
+                if !pat.starts_with("regex:")
+                    && (pat.starts_with('/') || !pat.ends_with(['/', '*']))
+                {
+                    errors.push(format!("seriesFolders[{idx}].folderPatterns must be relative and end in / or *: {pat}"));
+                }
                 if let Err(e) = validate_pattern(pat) {
                     errors.push(format!("seriesFolders[{idx}].folderPatterns `{pat}`: {e}"));
                 }

@@ -1,5 +1,6 @@
 use crate::archive::{
-    acquire_lock, convert_to_cbz, find_archives, move_file, remove_empty_dirs, ARCHIVE_EXTENSIONS,
+    acquire_lock, convert_to_cbz, find_archives, find_inputs, move_file, remove_empty_dirs,
+    ARCHIVE_EXTENSIONS,
 };
 use crate::config::{CliOverrides, ResolvedConfig};
 use crate::komga::KomgaClient;
@@ -8,6 +9,8 @@ use crate::utils::get_clean_path;
 use anyhow::Result;
 use clap::{ArgAction, Parser};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tokio::time::sleep;
 use tracing::{error, info, warn};
 use walkdir::WalkDir;
 
@@ -75,13 +78,18 @@ pub struct Cli {
     #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
     pub verbose: u8,
 
-    #[arg(long = "baseUrl", env = "CE_BASE_URL")]
+    #[arg(
+        long = "baseUrl",
+        alias = "base-url",
+        env = "CE_BASE_URL",
+        hide_env_values = true
+    )]
     pub base_url: Option<String>,
 
-    #[arg(long = "username", env = "CE_USERNAME")]
+    #[arg(long = "username", env = "CE_USERNAME", hide_env_values = true)]
     pub username: Option<String>,
 
-    #[arg(long = "password", env = "CE_PASSWORD")]
+    #[arg(long = "password", env = "CE_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
 }
 
@@ -120,7 +128,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        println!("{}", serde_json::to_string_pretty(&strings)?);
+        let json = serde_json::to_string_pretty(&strings)?;
+        std::fs::write("showArchives.json", &json)?;
+        println!("{json}");
         return Ok(());
     }
 
@@ -135,9 +145,10 @@ pub async fn run(cli: Cli) -> Result<()> {
         for err in &pattern_errors {
             error!("Invalid pattern in config: {err}");
         }
-        if cli.validate_config {
-            anyhow::bail!("Config validation failed with {} errors", pattern_errors.len());
-        }
+        anyhow::bail!(
+            "Config validation failed with {} errors",
+            pattern_errors.len()
+        );
     }
     if cli.validate_config {
         info!(
@@ -156,7 +167,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 warn!("Queue path does not exist: {}", qpath.display());
                 continue;
             }
-            let archives = find_archives(qpath, ARCHIVE_EXTENSIONS);
+            let archives = find_inputs(qpath, false)?;
             let mut identified = Vec::new();
             for a in archives {
                 match identify_archive(&a, qcfg, &qcfg.queue_path) {
@@ -192,6 +203,46 @@ pub async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if cli.set_meta_data {
+        let mut failures = 0;
+        let targets: Vec<_> = if let Some(target) = cli.target_path.as_deref() {
+            vec![(get_clean_path(target), &config.series_folders[0])]
+        } else {
+            config
+                .queue_folders
+                .iter()
+                .map(|q| (q.queue_path.clone(), &q.series))
+                .collect()
+        };
+        for (root, series) in targets {
+            let base = Path::new(&root);
+            anyhow::ensure!(base.exists(), "Metadata target does not exist: {root}");
+            let parent = if base.is_file() {
+                base.parent().unwrap_or(Path::new("."))
+            } else {
+                base
+            };
+            for path in find_archives(base, ARCHIVE_EXTENSIONS) {
+                if let Err(e) =
+                    crate::meta::write_metadata(&path, series, &parent.to_string_lossy())
+                {
+                    error!("Metadata update failed for {}: {e:#}", path.display());
+                    failures += 1;
+                }
+            }
+        }
+        anyhow::ensure!(failures == 0, "{failures} metadata update(s) failed");
+        return Ok(());
+    }
+
+    if cli.get_covers
+        || cli.download_cover.is_some()
+        || cli.cover_query.is_some()
+        || cli.no_cover_validate
+    {
+        anyhow::bail!("External cover search is unavailable in this build");
+    }
+
     if cli.convert_to_cbz {
         let target = cli
             .target_path
@@ -199,13 +250,19 @@ pub async fn run(cli: Cli) -> Result<()> {
             .map(get_clean_path)
             .ok_or_else(|| anyhow::anyhow!("--convertToCBZ requires a target path"))?;
         let sf = &config.series_folders[0];
-        let archives = find_archives(Path::new(&target), ARCHIVE_EXTENSIONS);
+        let archives = find_inputs(Path::new(&target), true)?;
+        anyhow::ensure!(!archives.is_empty(), "No archives or image folders found");
+        let mut failures = 0;
         for a in archives {
             match convert_to_cbz(&a, sf, true) {
                 Ok(out) => info!("Converted `{}` -> {:?}", a.display(), out),
-                Err(e) => error!("Failed to convert `{}`: {e}", a.display()),
+                Err(e) => {
+                    error!("Failed to convert `{}`: {e:#}", a.display());
+                    failures += 1;
+                }
             }
         }
+        anyhow::ensure!(failures == 0, "{failures} conversion(s) failed");
         return Ok(());
     }
 
@@ -214,7 +271,23 @@ pub async fn run(cli: Cli) -> Result<()> {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("comiceater.lock");
-        let _lock = acquire_lock(&lock_path)?;
+        let mut attempts = 0;
+        let _lock = loop {
+            match acquire_lock(&lock_path) {
+                Ok(lock) => break lock,
+                Err(e)
+                    if attempts < 4
+                        && e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+                {
+                    attempts += 1;
+                    warn!("Waiting for maintenance lock (retry {attempts}/4)");
+                    sleep(Duration::from_secs(60)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let mut failures = 0;
 
         let mut touched_series_roots = Vec::new();
         for qcfg in &config.queue_folders {
@@ -224,24 +297,33 @@ pub async fn run(cli: Cli) -> Result<()> {
                 continue;
             }
             let mpath = PathBuf::from(&qcfg.maintenance_folder);
-            // Move queue files into maintenance folder
-            for entry in WalkDir::new(qpath).into_iter().filter_map(|e| e.ok()) {
-                if !entry.file_type().is_file() {
+            if qcfg.series.should_download_cover && !qcfg.series.offline {
+                warn!("External cover search is unavailable. Continuing without downloaded covers");
+            }
+            let archives = match stage_queue(
+                qpath,
+                &mpath,
+                &lock_path,
+                Path::new(&config.config_file),
+            )
+            .await
+            {
+                Ok(inputs) => inputs,
+                Err(e) => {
+                    error!("Queue staging failed for {}: {e:#}", qpath.display());
+                    failures += 1;
                     continue;
                 }
-                let rel = entry.path().strip_prefix(qpath)?;
-                let dest = mpath.join(rel);
-                move_file(entry.path(), &dest, false)?;
-            }
-            let _ = remove_empty_dirs(qpath, Some(qpath));
-
-            let archives = find_archives(&mpath, ARCHIVE_EXTENSIONS);
+            };
             let mut cbz_paths = Vec::new();
             if cli.maintain_collection {
                 for a in archives {
                     match convert_to_cbz(&a, &qcfg.series, true) {
                         Ok(outs) => cbz_paths.extend(outs),
-                        Err(e) => error!("CBZ conversion failed for `{}`: {e}", a.display()),
+                        Err(e) => {
+                            error!("CBZ conversion failed for `{}`: {e:#}", a.display());
+                            failures += 1;
+                        }
                     }
                 }
             } else {
@@ -249,24 +331,34 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
 
             let mut identified = Vec::new();
+            let mut naming = qcfg.clone();
+            if !cli.maintain_collection {
+                naming.series.trim_white_space = false;
+                naming.series.upscale = false;
+                naming.series.split_pages = false;
+            }
             for cbz in cbz_paths {
-                match identify_archive(&cbz, qcfg, &qcfg.maintenance_folder) {
+                match identify_archive(&cbz, &naming, &qcfg.maintenance_folder) {
                     Ok(id) => identified.push(id),
-                    Err(e) => error!("Series identification failed for `{}`: {e}", cbz.display()),
+                    Err(e) => {
+                        error!("Series identification failed for `{}`: {e}", cbz.display());
+                        failures += 1;
+                    }
                 }
             }
-            enrich_with_anilist(&mut identified, qcfg).await?;
+            enrich_with_anilist(&mut identified, &naming).await?;
             let results = move_identified_archives(&identified, &mpath);
             for res in results {
                 if let Err(e) = res {
                     error!("Move to series folder failed: {e}");
+                    failures += 1;
                 }
             }
             touched_series_roots.push(qcfg.series.series_root.clone());
-            let _ = remove_empty_dirs(&mpath, None);
+            let _ = remove_empty_dirs(&mpath, Some(qpath));
         }
 
-        if cli.maintain_collection {
+        if cli.maintain_collection && !cli.offline {
             if let Some(ref komga_cfg) = config.komga {
                 if let Ok(client) = KomgaClient::from_config(komga_cfg) {
                     let tmp_root = std::env::temp_dir().join("comiceater-covers");
@@ -279,9 +371,75 @@ pub async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        anyhow::ensure!(
+            failures == 0,
+            "{failures} operation(s) failed. Check queue and maintenance folders"
+        );
         return Ok(());
     }
+    anyhow::bail!("No command selected. See --help")
+}
 
-    error!("No command run (specify --maintainCollection, --suggestNaming, --convertToSeries, --convertToCBZ, --komga, --showArchives, or --validateConfig)");
-    Ok(())
+fn snapshot(queue: &Path, lock: &Path, config: &Path) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(queue)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| !e.path().starts_with(queue.join("potentialDupes")))
+    {
+        let entry = entry?;
+        if entry.file_type().is_file() && entry.path() != lock && entry.path() != config {
+            let meta = entry.metadata()?;
+            files.push((entry.into_path(), meta.len(), meta.modified()?));
+        }
+    }
+    Ok(files)
+}
+
+async fn stage_queue(
+    queue: &Path,
+    dest: &Path,
+    lock: &Path,
+    config: &Path,
+) -> Result<Vec<PathBuf>> {
+    anyhow::ensure!(
+        dest == queue || !dest.starts_with(queue),
+        "Maintenance folder must be outside queue"
+    );
+    let mut files = snapshot(queue, lock, config)?;
+    let mut delay = 1;
+    while !files.is_empty() {
+        sleep(Duration::from_secs(delay)).await;
+        let next = snapshot(queue, lock, config)?;
+        if files == next {
+            break;
+        }
+        files = next;
+        delay = (delay * 2).min(8);
+    }
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    if dest == queue {
+        return find_inputs(queue, false);
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(dest)?;
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, _, _) in files {
+        let to = dest.join(from.strip_prefix(queue)?);
+        if let Err(error) = move_file(&from, &to, false) {
+            for (source, target) in moved.into_iter().rev() {
+                if let Err(e) = move_file(&target, &source, false) {
+                    error!("Queue rollback failed for {}: {e}", target.display());
+                }
+            }
+            return Err(error.into());
+        }
+        moved.push((from, to));
+    }
+    let _ = remove_empty_dirs(queue, Some(queue));
+    find_inputs(dest, false)
 }

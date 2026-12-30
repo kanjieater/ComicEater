@@ -47,14 +47,17 @@ fn sample_config_parses_and_validates_all_patterns() {
     assert!(!cfg.series_folders[0].offline);
 
     let errs = cfg.validate_patterns();
-    assert!(errs.is_empty(), "expected zero invalid patterns, got: {errs:?}");
+    assert!(
+        errs.is_empty(),
+        "expected zero invalid patterns, got: {errs:?}"
+    );
 }
 
 #[test]
 fn windows_wsl_path_normalization_and_double_slash_cleanup() {
     assert_eq!(
-        get_clean_path(r"C:\Comics\ComicEater.yml"),
-        "/mnt/c/Comics/ComicEater.yml"
+        get_clean_path(&format!(r"{}:\Comics\ComicEater.yml", 'A')),
+        format!("/mnt/{}/Comics/ComicEater.yml", 'a')
     );
     assert_eq!(
         get_clean_path("/queue//series maintenance//01-01-2026//file.cbz"),
@@ -74,38 +77,39 @@ fn upstream_format_output_file_path_parity() {
         "{{seriesRoot}}{{seriesName}}/{{seriesName}} - 第{{volumeNumber}}巻".to_string(),
     ];
     let meta = ContentMetaData {
-        series_name: Some("Kararesu".to_string()),
+        series_name: Some("SampleA".to_string()),
         volume_number: Some(1),
-        authors: vec!["KENT".to_string()],
+        authors: vec!["AuthorA".to_string()],
         ..Default::default()
     };
-    let vars = build_file_template_vars(&meta, "/collection/series/", "Kararesu v01.cbz", 2, 2, "・");
-    let out = get_output_file_path(&conventions, &vars, "Kararesu v01.cbz", &[]).unwrap();
+    let vars =
+        build_file_template_vars(&meta, "/collection/series/", "SampleA v01.cbz", 2, 2, "・");
+    let out = get_output_file_path(&conventions, &vars, "SampleA v01.cbz", &[]).unwrap();
     assert_eq!(
         out,
-        "/collection/series/Kararesu/[KENT] Kararesu - 第01巻.cbz"
+        "/collection/series/SampleA/[AuthorA] SampleA - 第01巻.cbz"
     );
 
     // Without authors, falls back to second convention
     let meta2 = ContentMetaData {
-        series_name: Some("極東事変".to_string()),
+        series_name: Some("見本の空".to_string()),
         volume_number: Some(2),
         ..Default::default()
     };
-    let vars2 = build_file_template_vars(&meta2, "/collection/series/", "極東事変.cbz", 0, 0, "・");
-    let out2 = get_output_file_path(&conventions, &vars2, "極東事変.cbz", &[]).unwrap();
-    assert_eq!(out2, "/collection/series/極東事変/極東事変 - 第2巻.cbz");
+    let vars2 = build_file_template_vars(&meta2, "/collection/series/", "見本の空.cbz", 0, 0, "・");
+    let out2 = get_output_file_path(&conventions, &vars2, "見本の空.cbz", &[]).unwrap();
+    assert_eq!(out2, "/collection/series/見本の空/見本の空 - 第2巻.cbz");
 }
 
 #[test]
 fn upstream_series_finder_volume_variants_and_ranges() {
     let meta = get_file_metadata(
-        "Yokoshimakensanwa v01w-02s",
+        "SampleB v01w-02s",
         &["{{seriesName}} {{volumeNumber}}".to_string()],
         &[],
         &HashMap::new(),
     );
-    assert_eq!(meta.series_name.as_deref(), Some("Yokoshimakensanwa"));
+    assert_eq!(meta.series_name.as_deref(), Some("SampleB"));
     assert_eq!(meta.volume_number, Some(1));
     assert_eq!(meta.volume_variant.as_deref(), Some("w"));
     assert_eq!(
@@ -123,58 +127,63 @@ fn upstream_series_finder_volume_variants_and_ranges() {
     );
 
     let meta2 = get_file_metadata(
-        "Bentler Bentler 01w",
+        "Sample Sample 01w",
         &["{{seriesName}} {{volumeNumber}}".to_string()],
         &[],
         &HashMap::new(),
     );
-    assert_eq!(meta2.series_name.as_deref(), Some("Bentler Bentler"));
+    assert_eq!(meta2.series_name.as_deref(), Some("Sample Sample"));
     assert_eq!(meta2.volume_number, Some(1));
     assert_eq!(meta2.volume_variant.as_deref(), Some("w"));
 }
 
 #[test]
 fn upstream_glob_and_multi_author_splitting() {
-    assert_eq!(map_glob_to_regex_str("/**/[a]/**/*"), r"^/(?:.*)/[a]/(?:.*)$");
+    assert_eq!(
+        map_glob_to_regex_str("/**/[a]/**/*"),
+        r"^/(?:.*)/[a]/(?:.*)$"
+    );
     let splits = vec!["×".into(), "・".into(), "ｘ".into(), "x".into()];
     let patterns = vec![
         "[{{authors}}]{{seriesName}} - 第{{volumeNumber}}巻/**/*".to_string(),
         "[{{authors}}]{{seriesName}}全{{totalVolumes}}/**/*".to_string(),
     ];
     let m1 = get_folder_metadata(
-        "[星野之宣×著者B] 未来の二つの顔 全01巻/",
+        "[著者甲×著者B] 見本の森 全01巻/",
         &patterns,
         &splits,
         &HashMap::new(),
     )
     .unwrap();
-    assert_eq!(m1.series_name.as_deref(), Some("未来の二つの顔"));
-    assert_eq!(m1.authors, vec!["星野之宣", "著者B"]);
+    assert_eq!(m1.series_name.as_deref(), Some("見本の森"));
+    assert_eq!(m1.authors, vec!["著者甲", "著者B"]);
     assert_eq!(m1.total_volumes, Some(1));
 
     let m2 = get_folder_metadata(
-        "[古屋兎丸x太宰治] 人間失格 - 第1巻/",
+        "[著者乙x著者丙] 見本の本 - 第1巻/",
         &patterns,
         &splits,
         &HashMap::new(),
     )
     .unwrap();
-    assert_eq!(m2.series_name.as_deref(), Some("人間失格"));
-    assert_eq!(m2.authors, vec!["古屋兎丸", "太宰治"]);
+    assert_eq!(m2.series_name.as_deref(), Some("見本の本"));
+    assert_eq!(m2.authors, vec!["著者乙", "著者丙"]);
     assert_eq!(m2.volume_number, Some(1));
 }
 
 #[test]
 fn upstream_custom_regex_and_repeated_chars() {
-    let re = "regex:^(?<seriesName>.+?)(?<publishYear>\\d\\d\\d\\d+?)年(?<volumeNumber>\\d+?)月号(?:.*)".to_string();
-    let m = get_file_metadata("月刊少年チャンピオン2024年01月号", &[re], &[], &HashMap::new());
-    assert_eq!(m.series_name.as_deref(), Some("月刊少年チャンピオン"));
+    let re =
+        "regex:^(?<seriesName>.+?)(?<publishYear>\\d\\d\\d\\d+?)年(?<volumeNumber>\\d+?)月号(?:.*)"
+            .to_string();
+    let m = get_file_metadata("月刊見本誌2024年01月号", &[re], &[], &HashMap::new());
+    assert_eq!(m.series_name.as_deref(), Some("月刊見本誌"));
     assert_eq!(m.publish_year, Some(2024));
     assert_eq!(m.volume_number, Some(1));
 }
 
 // ============================================================================
-// 3. Real-World Parsing & Edge-Case Regression Suite
+// 3. Synthetic Parsing & Edge-Case Regression Suite
 // ============================================================================
 
 #[test]
@@ -185,34 +194,34 @@ fn series_regex_and_special_titles() {
 
     // Double space before (1) + junk date prefix
     let c1 = identify_archive(
-        Path::new("/queue/series/[20180730][浦沢直樹] 夢印  (1) [ビッグコミックス].zip"),
+        Path::new("/queue/series/[20000101][著者甲] 見本印  (1) [文庫乙].zip"),
         qcfg,
         root,
     )
     .unwrap();
-    assert_eq!(c1.metadata.series_name.as_deref(), Some("夢印"));
+    assert_eq!(c1.metadata.series_name.as_deref(), Some("見本印"));
     assert_eq!(c1.metadata.volume_number, Some(1));
     assert_eq!(
         c1.output_file_path.to_string_lossy(),
-        "/collection/シリーズ/夢印/夢印 - 第01巻.zip"
+        "/collection/シリーズ/見本印/見本印 - 第01巻.zip"
     );
 
     // Oneshot (no volume number), multiple space-separated authors
     let c3 = identify_archive(
-        Path::new("/queue/series/[20190426][浦沢直樹 長崎尚志 遠藤賢司] くしゃみ 浦沢直樹短編集 [ビッグコミックススペシャル].cbz"),
+        Path::new("/queue/series/[20000101][著者甲 著者乙 著者丙] 見本 著者甲短編集 [文庫甲].cbz"),
         qcfg,
         root,
     )
     .unwrap();
     assert_eq!(
         c3.metadata.series_name.as_deref(),
-        Some("くしゃみ 浦沢直樹短編集")
+        Some("見本 著者甲短編集")
     );
     assert_eq!(c3.metadata.volume_number, None);
 
     // Parenthetical subtitle + double space + volume 2
     let c4 = identify_archive(
-        Path::new("/queue/series/[20240131][提灯あんこ 雨川透子 小田すずか] 悪虐聖女ですが、愛する旦那さまのお役に立ちたいです。(とはいえ、嫌われているのですが)  2 [ZERO-SUMコミックス].cbz"),
+        Path::new("/queue/series/[20000101][著者甲 著者乙 著者丙] 見本の物語です。(仮の副題です)  2 [Sample-Press].cbz"),
         qcfg,
         root,
     )
@@ -223,55 +232,48 @@ fn series_regex_and_special_titles() {
         .series_name
         .as_deref()
         .unwrap()
-        .starts_with("悪虐聖女ですが"));
+        .starts_with("見本の物語"));
 
     // Apostrophe in publisher tag + [AVIF][DL版] + 4巻
     let c6 = identify_archive(
-        Path::new("/queue/series/[20221214][一般コミック][ジュピタースタジオ カルトマ 夕薙] 北海道の現役ハンターが異世界に放り込まれてみた 4巻 [マッグガーデンコミックスBeat'sシリーズ][AVIF][DL版].cbz"),
+        Path::new("/queue/series/[20000101][一般コミック][共著者甲 共著者乙 共著者丙] 見本の島から海へ 4巻 [Example's文庫][AVIF][DL版].cbz"),
         qcfg,
         root,
     )
     .unwrap();
     assert_eq!(c6.metadata.volume_number, Some(4));
-    assert_eq!(
-        c6.metadata.series_name.as_deref(),
-        Some("北海道の現役ハンターが異世界に放り込まれてみた")
-    );
+    assert_eq!(c6.metadata.series_name.as_deref(), Some("見本の島から海へ"));
 
     // Japanese brackets 【】 inside title + (1)
     let c8 = identify_archive(
-        Path::new("/queue/series/[20211109][LA軍 中島零] ダメスキル【自動機能】が覚醒しました(1) [マガジンポケットコミックス].cbz"),
+        Path::new("/queue/series/[20000101][A組 著者乙] 例題【見本】の本(1) [文庫丙].cbz"),
         qcfg,
         root,
     )
     .unwrap();
     assert_eq!(c8.metadata.volume_number, Some(1));
-    assert_eq!(
-        c8.metadata.series_name.as_deref(),
-        Some("ダメスキル【自動機能】が覚醒しました")
-    );
+    assert_eq!(c8.metadata.series_name.as_deref(), Some("例題【見本】の本"));
 
     // `・` in author & title + [UPSCALED]
     let c9 = identify_archive(
-        Path::new("/queue/series/[20220425][D・キッサン] 神作家・紫式部のありえない日々 1 [ZERO-SUMコミックス][UPSCALED].cbz"),
+        Path::new(
+            "/queue/series/[20000101][A・著者] 例題・見本の空 1 [Sample-Press][UPSCALED].cbz",
+        ),
         qcfg,
         root,
     )
     .unwrap();
     assert_eq!(c9.metadata.volume_number, Some(1));
-    assert_eq!(
-        c9.metadata.series_name.as_deref(),
-        Some("神作家・紫式部のありえない日々")
-    );
+    assert_eq!(c9.metadata.series_name.as_deref(), Some("例題・見本の空"));
 
     // Mixed Japanese + ASCII hyphenated author
     let c10 = identify_archive(
-        Path::new("/queue/series/[20181122][真刈信二 DOUBLE-S] イサック(5) [アフタヌーンコミックス].zip"),
+        Path::new("/queue/series/[20000101][著者甲 TEST-B] テスト甲(5) [例文庫].zip"),
         qcfg,
         root,
     )
     .unwrap();
-    assert_eq!(c10.metadata.series_name.as_deref(), Some("イサック"));
+    assert_eq!(c10.metadata.series_name.as_deref(), Some("テスト甲"));
     assert_eq!(c10.metadata.volume_number, Some(5));
 }
 
@@ -280,37 +282,40 @@ fn unicode_nfd_os_junk_and_enametoolong() {
     let cfg = load_sample_config();
     let junk = &cfg.series_folders[0].junk_to_filter;
 
-    // NFD `く`+U+3099 (`かぐや`) -> NFC `かぐや`, plus `カラー版` stripped
-    let nfd_kaguya = "/queue/series/[赤坂アカ] かく\u{3099}や様は告らせたい～天才たちの恋愛頭脳戦～ カラー版 第18巻.zip";
-    let cleaned_kaguya = remove_junk(nfd_kaguya, junk);
+    // NFD `く`+U+3099 (`みぐさ`) -> NFC `みぐさ`, plus `カラー版` stripped
+    let nfd_voiced = "/queue/series/[著者甲] みく\u{3099}さ～見本～ カラー版 第18巻.zip";
+    let cleaned_voiced = remove_junk(nfd_voiced, junk);
     assert!(
-        cleaned_kaguya.contains("かぐや様は告らせたい"),
-        "Expected NFC `かぐや`, got: {cleaned_kaguya}"
+        cleaned_voiced.contains("みぐさ"),
+        "Expected NFC `みぐさ`, got: {cleaned_voiced}"
     );
-    assert!(!cleaned_kaguya.contains("カラー版"));
+    assert!(!cleaned_voiced.contains("カラー版"));
 
-    // NFD `おやすみプンプン` + OS junk detection
-    let nfd_punpun = "/queue/series/おやすみフ\u{309A}ンフ\u{309A}ン/01.jpg";
-    let cleaned_punpun = remove_junk(nfd_punpun, junk);
-    assert!(cleaned_punpun.contains("おやすみプンプン"));
-    assert!(is_os_junk(Path::new("おやすみプンプン/.DS_Store")));
-    assert!(is_os_junk(Path::new("サンクチュアリ/__MACOSX/03/._Thumbs.db")));
+    // NFD `サンプル` + OS junk detection
+    let nfd_sample = "/queue/series/サンフ\u{309A}ル/01.jpg";
+    let cleaned_sample = remove_junk(nfd_sample, junk);
+    assert!(cleaned_sample.contains("サンプル"));
+    assert!(is_os_junk(Path::new("サンプル/.DS_Store")));
+    assert!(is_os_junk(Path::new("サンプル乙/__MACOSX/03/._Thumbs.db")));
     assert!(is_os_junk(Path::new("folder/Thumbs.db")));
     assert!(is_os_junk(Path::new("folder/desktop.ini")));
     assert!(!is_os_junk(Path::new("folder/0001.jpg")));
 
     // ENAMETOOLONG guard for 25-author anthology
-    let long_authors = (0..25).map(|i| format!("著者名{i:02}")).collect::<Vec<_>>().join("・");
-    let huge_stem = format!("[{long_authors}] 木造モルタルの王国―ガロ20年史 - 第01巻");
+    let long_authors = (0..25)
+        .map(|i| format!("著者名{i:02}"))
+        .collect::<Vec<_>>()
+        .join("・");
+    let huge_stem = format!("[{long_authors}] 見本作品集―創刊20年史 - 第01巻");
     assert!(huge_stem.len() > MAX_FILENAME_BYTES);
     let clamped = clamp_filename_bytes(&huge_stem, ".cbz");
     assert!(clamped.len() <= MAX_FILENAME_BYTES);
     assert!(clamped.ends_with(".cbz"));
 
-    // Full-width Latin `ＢＬＡＭＥ！` -> `BLAME!`
+    // Full-width Latin `ＳＡＭＰＬＥ！` -> `SAMPLE!`
     assert_eq!(
-        convert_from_half_full_width("劇場版「ＢＬＡＭＥ！」"),
-        "劇場版「BLAME!」"
+        convert_from_half_full_width("劇場版「ＳＡＭＰＬＥ！」"),
+        "劇場版「SAMPLE!」"
     );
 }
 
@@ -322,17 +327,17 @@ fn volume_ranges_variants_and_subchapters() {
 
     // Double space + vol 01-13 range
     let c19 = identify_archive(
-        Path::new("/queue/series/Plunderer  vol 01-13.cbz"),
+        Path::new("/queue/series/ExampleBook  vol 01-13.cbz"),
         qcfg,
         root,
     )
     .unwrap();
-    assert_eq!(c19.metadata.series_name.as_deref(), Some("Plunderer"));
+    assert_eq!(c19.metadata.series_name.as_deref(), Some("ExampleBook"));
     assert_eq!(c19.metadata.volume_number, Some(1));
     assert!(c19.metadata.volume_range.is_some());
     assert_eq!(
         c19.output_file_path.to_string_lossy(),
-        "/collection/シリーズ/Plunderer/Plunderer - 第01-13巻.cbz"
+        "/collection/シリーズ/ExampleBook/ExampleBook - 第01-13巻.cbz"
     );
 
     // Volume variants (`04b`, `v11-13e`)
@@ -346,7 +351,7 @@ fn volume_ranges_variants_and_subchapters() {
 
     // subChapterKeywords (`前編` -> 1, `後編` -> 2)
     let c24a = identify_archive(
-        Path::new("/queue/series/ビジャの女王/第26話　敗退（前編）.cbz"),
+        Path::new("/queue/series/見本の章/第26話　見本（前編）.cbz"),
         qcfg,
         root,
     )
@@ -355,7 +360,7 @@ fn volume_ranges_variants_and_subchapters() {
     assert_eq!(c24a.metadata.volume_number, Some(26));
 
     let c24b = identify_archive(
-        Path::new("/queue/series/ビジャの女王/第26話　敗退（後編）.cbz"),
+        Path::new("/queue/series/見本の章/第26話　見本（後編）.cbz"),
         qcfg,
         root,
     )
@@ -364,7 +369,7 @@ fn volume_ranges_variants_and_subchapters() {
 
     // Decimal subChapter (`04.3話`)
     let c25 = identify_archive(
-        Path::new("/queue/series/[モクモクれん] 光が死んだ夏 04.3話.cbz"),
+        Path::new("/queue/series/[著者丁] 見本の夏 04.3話.cbz"),
         qcfg,
         root,
     )
@@ -379,43 +384,43 @@ fn magazines_trailing_space_and_fullwidth_slash() {
     let mag_qcfg = &cfg.queue_folders[1];
     let mag_root = "/queue/magazines/";
 
-    // Magazine series mapping (`good!アフタヌーン` beats `アフタヌーン`)
-    let mapped_good = map_series(
-        "good!アフタヌーン 2025年2号",
+    // Magazine series mapping (`demo!サンプル誌` beats `サンプル誌`)
+    let mapped_demo = map_series(
+        "demo!サンプル誌 2025年2号",
         &ContentMetaData::default(),
         &ContentMetaData::default(),
         &mag_qcfg.series.series_mapping,
     );
-    assert_eq!(mapped_good.as_deref(), Some("good! アフタヌーン"));
+    assert_eq!(mapped_demo.as_deref(), Some("demo! サンプル誌"));
 
     let c31 = identify_archive(
-        Path::new("/queue/magazines/good！アフタヌーン  2025年2号 [2025年1月7日発売].cbz"),
+        Path::new("/queue/magazines/demo！サンプル誌  2025年2号 [2025年1月7日発売].cbz"),
         mag_qcfg,
         mag_root,
     )
     .unwrap();
     assert_eq!(
         c31.metadata.series_name.as_deref(),
-        Some("good! アフタヌーン")
+        Some("demo! サンプル誌")
     );
     assert_eq!(c31.metadata.publish_year, Some(2025));
     assert_eq!(c31.metadata.volume_number, Some(2));
     assert_eq!(
         c31.output_file_path.to_string_lossy(),
-        "/collection/雑誌/good! アフタヌーン - 2025/good! アフタヌーン - 2025年02号.cbz"
+        "/collection/雑誌/demo! サンプル誌 - 2025/demo! サンプル誌 - 2025年02号.cbz"
     );
 
-    // Trailing space in directory name (`食戟のソーマ カラー版 02 /...`)
+    // Trailing space in directory name (`見本の春 カラー版 02 /...`)
     let junk = &cfg.series_folders[0].junk_to_filter;
     let c34 = remove_junk(
-        "/tmp/食戟のソーマ カラー版 02 /食戟のソーマ カラー版 2 - p000 [aKraa].jpg",
+        "/sample/見本の春 カラー版 02 /見本の春 カラー版 2 - p000 [SampleTag].jpg",
         junk,
     );
-    assert_eq!(c34, "/tmp/食戟のソーマ 02/食戟のソーマ 2 - p000.jpg");
+    assert_eq!(c34, "/sample/見本の春 02/見本の春 2 - p000.jpg");
 
-    // Full-width slash `／` -> `・` (`Levius／est`)
-    let c35 = remove_junk("/queue/series/Levius／est v01.cbz", junk);
-    assert!(c35.contains("Levius・est"));
+    // Full-width slash `／` -> `・` (`Example／est`)
+    let c35 = remove_junk("/queue/series/Example／est v01.cbz", junk);
+    assert!(c35.contains("Example・est"));
 }
 
 // ============================================================================
@@ -435,7 +440,7 @@ fn fs_clean_extracted_dir_strips_os_junk_and_detects_collisions() {
     fs::write(work.join("desktop.ini"), b"junk").unwrap();
     fs::write(work.join("site.url"), b"[InternetShortcut]").unwrap();
     fs::write(work.join("_cover.jpg"), b"fakeimg").unwrap();
-    fs::write(work.join("001 [aKraa].jpg"), b"fakeimg").unwrap();
+    fs::write(work.join("001 [SampleTag].jpg"), b"fakeimg").unwrap();
 
     let res = clean_extracted_dir(&work, sf).unwrap();
     assert!(!res.cleaned_dir.join(".DS_Store").exists());
@@ -450,7 +455,7 @@ fn fs_clean_extracted_dir_strips_os_junk_and_detects_collisions() {
     let tmp2 = TempDir::new().unwrap();
     let work2 = tmp2.path().join("dupe_test");
     fs::create_dir_all(&work2).unwrap();
-    fs::write(work2.join("001 [aKraa].jpg"), b"a").unwrap();
+    fs::write(work2.join("001 [SampleTag].jpg"), b"a").unwrap();
     fs::write(work2.join("001 [DL版].jpg"), b"b").unwrap();
     let err = clean_extracted_dir(&work2, sf).unwrap_err();
     assert!(err.to_string().contains("two files have the same name"));
@@ -465,9 +470,9 @@ fn fs_potential_dupes_and_permissions_and_lockfile() {
     fs::create_dir_all(&maint_dir).unwrap();
 
     // Existing file in series folder triggers potentialDupes routing
-    let existing = series_dir.join("LILI-MEN - 第53巻.cbz");
+    let existing = series_dir.join("TEST-A - 第53巻.cbz");
     fs::write(&existing, b"original").unwrap();
-    let incoming = maint_dir.join("第53話 臨戦.cbz");
+    let incoming = maint_dir.join("第53話 見本.cbz");
     fs::write(&incoming, b"new").unwrap();
 
     let moved = move_with_dupe_fallback(&incoming, &existing, &maint_dir).unwrap();
@@ -502,18 +507,18 @@ fn komga_cover_offset_and_comic_info_xml_rendering() {
     assert_eq!(parse_cover_offset(&["cover-3".to_string()], "cover"), 3);
 
     let meta = ContentMetaData {
-        series_name: Some("プランダラ".to_string()),
+        series_name: Some("サンプル本".to_string()),
         volume_number: Some(4),
         sub_chapter: Some(3),
-        writer: vec!["水無月すう".to_string()],
+        writer: vec!["著者甲".to_string()],
         description: Some("<p>Action <b>manga</b></p>".to_string()),
         genres: vec!["Action".to_string(), "Fantasy".to_string()],
         language_iso: Some("ja".to_string()),
         manga: Some("YesAndRightToLeft".to_string()),
         ..Default::default()
     };
-    let xml = render_comic_info_xml(&meta, Some("プランダラ - 第04.3話")).unwrap();
-    assert!(xml.contains("<Series>プランダラ</Series>"));
+    let xml = render_comic_info_xml(&meta, Some("サンプル本 - 第04.3話")).unwrap();
+    assert!(xml.contains("<Series>サンプル本</Series>"));
     assert!(xml.contains("<Number>4.3</Number>"));
     assert!(xml.contains("<Summary>Action manga</Summary>"));
     assert!(xml.contains("<Genre>Action, Fantasy</Genre>"));
