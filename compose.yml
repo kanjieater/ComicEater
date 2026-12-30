@@ -1,19 +1,22 @@
 services:
   comiceater:
-    # Run from source
     build:
       context: .
       dockerfile: Dockerfile
     container_name: comiceater
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
     volumes:
-      # - /lockfile:/lockfile # Required to be shared local folder to avoid raceconditions if multiple programs can launch ComicEater
-      - /mnt/w/collection:/mnt/w/collection/
-      - /mnt/g/queue:/mnt/g/queue/
-    env_file: ".env"
+      - ./collection:/collection
+      - ./queue:/queue
+      - ./tmp:/tmp/comiceater
     environment:
-      - PUID=1000
-      - PGID=1000
-      - /etc/timezone:/etc/timezone:ro # TODO: potentially allow for env var
-
-    command: ["yarn", "main", "-vv", "--configFile", "/mnt/w/collection/ComicEater.yml", "--maintainCollection"]
-    # command: ["yarn", "main", "-vvv", "--configFile", "/mnt/w/collection/ComicEater.yml", "--getCovers", "--downloadCover", "/mnt/w/collection/シリーズ/イサック", "--coverQuery", "site:bookmeter.com イサック", "--noCoverValidate"]
+      - TMPDIR=/tmp/comiceater
+    command:
+      - "--configFile"
+      - "/collection/ComicEater.yml"
+      - "--maintainCollection"
+      - "-vv"

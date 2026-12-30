@@ -1,5 +1,4 @@
+target/
+.git/
 .env
-build/
-.vscode/
-coverage/
-.yarn
+logs/
