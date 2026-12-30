@@ -6,10 +6,14 @@ use crate::image_ops::{censor_cover_image, SUPPORTED_IMAGE_EXTENSIONS};
 use crate::utils::get_clean_path;
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{info, warn};
+
+pub const DEFAULT_LIST_PAGE_SIZE: usize = 1000;
+const MAX_LIST_PAGES: u32 = 10_000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct KomgaLibrary {
@@ -18,23 +22,42 @@ pub struct KomgaLibrary {
     pub root: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct PagedResponse<T> {
-    #[serde(default)]
-    content: Vec<T>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KomgaListSearchRequest {
+    full_text_search: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PagedResponse<T> {
+    #[serde(default = "Vec::new")]
+    content: Vec<T>,
+    #[serde(default)]
+    last: Option<bool>,
+    #[serde(default)]
+    total_pages: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct KomgaTaggedItem {
+    #[serde(default)]
+    pub id: String,
     pub url: String,
     #[serde(default)]
     pub metadata: KomgaMetadata,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct KomgaMetadata {
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KomgaTaggedContent {
+    pub series: Vec<KomgaTaggedItem>,
+    pub books: Vec<KomgaTaggedItem>,
 }
 
 pub struct KomgaClient {
@@ -43,6 +66,7 @@ pub struct KomgaClient {
     username: String,
     password: String,
     censor_tags: Vec<String>,
+    page_size: usize,
 }
 
 impl KomgaClient {
@@ -63,7 +87,13 @@ impl KomgaClient {
             username,
             password,
             censor_tags: cfg.censor_tag.clone(),
+            page_size: DEFAULT_LIST_PAGE_SIZE,
         })
+    }
+
+    pub fn with_page_size(mut self, page_size: usize) -> Self {
+        self.page_size = page_size.max(1);
+        self
     }
 
     pub async fn get_libraries(&self) -> Result<Vec<KomgaLibrary>> {
@@ -107,11 +137,13 @@ impl KomgaClient {
 
     pub async fn scan_matching_libraries(&self, series_roots: &[String]) -> Result<usize> {
         let libs = self.get_libraries().await?;
+        let normalized_roots: Vec<String> =
+            series_roots.iter().map(|sr| get_clean_path(sr)).collect();
         let mut to_scan: Vec<&KomgaLibrary> = libs
             .iter()
             .filter(|lib| {
                 let norm = get_clean_path(&lib.root);
-                series_roots.iter().any(|sr| sr.contains(&norm))
+                normalized_roots.iter().any(|sr| sr.contains(&norm))
             })
             .collect();
         if to_scan.is_empty() {
@@ -125,54 +157,88 @@ impl KomgaClient {
         Ok(scanned)
     }
 
+    async fn post_list_all<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        full_text_search: &str,
+    ) -> Result<Vec<T>> {
+        let url = format!("{}{}", self.base_url, endpoint);
+        let payload = KomgaListSearchRequest {
+            full_text_search: full_text_search.to_string(),
+        };
+        let mut items = Vec::new();
+        let mut page: u32 = 0;
+
+        loop {
+            let resp = self
+                .http
+                .post(&url)
+                .basic_auth(&self.username, Some(&self.password))
+                .query(&[
+                    ("page", page.to_string()),
+                    ("size", self.page_size.to_string()),
+                ])
+                .json(&payload)
+                .send()
+                .await
+                .with_context(|| format!("Komga POST {url} (page {page}) failed"))?;
+
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "Komga POST {url} (page {page}) returned HTTP {}",
+                    resp.status()
+                ));
+            }
+
+            let page_resp: PagedResponse<T> = resp.json().await.with_context(|| {
+                format!("Failed to parse Komga response from {url} (page {page})")
+            })?;
+
+            let page_empty = page_resp.content.is_empty();
+            items.extend(page_resp.content);
+
+            let has_more = match page_resp.last {
+                Some(true) => false,
+                Some(false) => {
+                    !page_empty && page_resp.total_pages.is_none_or(|total| page + 1 < total)
+                }
+                None => !page_empty && page_resp.total_pages.is_some_and(|total| page + 1 < total),
+            };
+
+            if !has_more {
+                break;
+            }
+            page = page
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Komga pagination overflow on {url}"))?;
+            if page >= MAX_LIST_PAGES {
+                return Err(anyhow!(
+                    "Komga pagination exceeded safety limit ({MAX_LIST_PAGES} pages) on {url}"
+                ));
+            }
+        }
+
+        Ok(items)
+    }
+
+    pub async fn get_by_tag(&self, tag: &str) -> Result<KomgaTaggedContent> {
+        let query = format!("tag:{tag}");
+        let series = self.post_list_all("/api/v1/series/list", &query).await?;
+        let books = self.post_list_all("/api/v1/books/list", &query).await?;
+        Ok(KomgaTaggedContent { series, books })
+    }
+
     pub async fn handle_tagged_covers(&self, tmp_root: &Path) -> Result<usize> {
-        let Some(censor_tag) = self.censor_tags.first() else {
+        let Some(censor_tag) = self.censor_tags.iter().find(|t| !t.trim().is_empty()) else {
             return Ok(0);
         };
-        let series_url = format!("{}/api/v1/series", self.base_url);
-        let books_url = format!("{}/api/v1/books", self.base_url);
-        let query = [
-            ("search", format!("tag:{censor_tag}")),
-            ("size", "1000".to_string()),
-        ];
-
-        let series_resp: PagedResponse<KomgaTaggedItem> = self
-            .http
-            .get(&series_url)
-            .basic_auth(&self.username, Some(&self.password))
-            .query(&query)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let books_resp: PagedResponse<KomgaTaggedItem> = self
-            .http
-            .get(&books_url)
-            .basic_auth(&self.username, Some(&self.password))
-            .query(&query)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let tagged = self.get_by_tag(censor_tag).await?;
 
         let mut processed = 0usize;
-        for item in series_resp
-            .content
-            .into_iter()
-            .chain(books_resp.content.into_iter())
-        {
-            if !item
-                .metadata
-                .tags
-                .iter()
-                .any(|tag| tag == censor_tag || tag.starts_with(&format!("{censor_tag}-")))
-            {
+        for item in tagged.series.into_iter().chain(tagged.books.into_iter()) {
+            let Some(offset) = match_censor_tag(&item.metadata.tags, censor_tag) else {
                 continue;
-            }
-            let offset = parse_cover_offset(&item.metadata.tags, censor_tag);
+            };
             let clean = PathBuf::from(get_clean_path(&item.url));
             let archives = if clean.is_file() {
                 vec![clean]
@@ -199,18 +265,28 @@ impl KomgaClient {
     }
 }
 
-pub fn parse_cover_offset(tags: &[String], censor_tag: &str) -> usize {
+pub fn match_censor_tag(tags: &[String], censor_tag: &str) -> Option<usize> {
+    if censor_tag.is_empty() {
+        return None;
+    }
+    let mut exact_match = false;
     for tag in tags {
-        if tag.contains(censor_tag) {
-            if let Some((_, rhs)) = tag.split_once('-') {
-                if let Ok(n) = rhs.parse::<usize>() {
-                    return n;
-                }
+        if tag == censor_tag {
+            exact_match = true;
+        } else if let Some(rhs) = tag
+            .strip_prefix(censor_tag)
+            .and_then(|rest| rest.strip_prefix('-'))
+        {
+            if let Ok(offset) = rhs.parse::<usize>() {
+                return Some(offset);
             }
-            return 0;
         }
     }
-    0
+    exact_match.then_some(0)
+}
+
+pub fn parse_cover_offset(tags: &[String], censor_tag: &str) -> usize {
+    match_censor_tag(tags, censor_tag).unwrap_or(0)
 }
 
 pub fn extract_and_censor_cover(
