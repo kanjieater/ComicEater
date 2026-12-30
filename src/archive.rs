@@ -147,6 +147,7 @@ pub fn find_archives(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
 pub fn validate_archive(archive_path: &Path) -> Result<ArchiveBackend> {
     let status_7z = Command::new("7z")
         .arg("t")
+        .arg("-p")
         .arg("-spd")
         .arg("--")
         .arg(archive_path)
@@ -224,6 +225,7 @@ pub fn extract_archive(
     let output = match backend {
         ArchiveBackend::SevenZip => Command::new("7z")
             .arg("x")
+            .arg("-p")
             .arg("-aos")
             .arg("-spd")
             .current_dir(dest_dir)
@@ -253,84 +255,149 @@ pub fn extract_archive(
     Ok(())
 }
 
-/// List internal entries of an archive using `7z l -slt` (robust against spaces & `*` in filenames).
+/// List internal entries of an archive using `7z l -slt` with `unrar lt` fallback for RAR/CBR.
 pub fn list_archive_contents(archive_path: &Path) -> Result<Vec<String>> {
     let output = Command::new("7z")
         .arg("l")
+        .arg("-p")
         .arg("-slt")
         .arg("-spd")
         .arg("--")
         .arg(archive_path)
         .output()
         .context("Failed to execute `7z l -slt`")?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "Failed to list archive `{}`: {}",
-            archive_path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut files = Vec::new();
-    let mut in_entries = false;
-    let mut current_path: Option<String> = None;
-    let mut is_folder = false;
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut files = Vec::new();
+        let mut in_entries = false;
+        let mut current_path: Option<String> = None;
+        let mut is_folder = false;
 
-    for line in stdout.lines() {
-        if line == "----------" {
-            in_entries = true;
-            continue;
+        for line in stdout.lines() {
+            if line == "----------" {
+                in_entries = true;
+                continue;
+            }
+            if !in_entries {
+                continue;
+            }
+            if line.is_empty() {
+                if let Some(p) = current_path.take() {
+                    if !is_folder && !is_os_junk(Path::new(&p)) {
+                        files.push(p);
+                    }
+                }
+                is_folder = false;
+                continue;
+            }
+            if let Some(p) = line.strip_prefix("Path = ") {
+                current_path = Some(p.to_string());
+            } else if let Some(f) = line.strip_prefix("Folder = ") {
+                is_folder = f.trim() == "+";
+            }
         }
-        if !in_entries {
-            continue;
+        if let Some(p) = current_path {
+            if !is_folder && !is_os_junk(Path::new(&p)) {
+                files.push(p);
+            }
         }
-        if line.is_empty() {
-            if let Some(p) = current_path.take() {
-                if !is_folder && !is_os_junk(Path::new(&p)) {
-                    files.push(p);
+        files.sort_by(|a, b| natord::compare(a, b));
+        return Ok(files);
+    }
+
+    if let Ok(rar_out) = Command::new("unrar")
+        .arg("lt")
+        .arg("-p-")
+        .arg("-idq")
+        .arg("--")
+        .arg(archive_path)
+        .output()
+    {
+        if rar_out.status.success() {
+            let stdout = String::from_utf8_lossy(&rar_out.stdout);
+            let mut files = Vec::new();
+            let mut current_name: Option<String> = None;
+            let mut is_file = false;
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    if let Some(name) = current_name.take() {
+                        if is_file && !is_os_junk(Path::new(&name)) {
+                            files.push(name);
+                        }
+                    }
+                    is_file = false;
+                    continue;
+                }
+                if let Some(name) = trimmed.strip_prefix("Name: ") {
+                    if let Some(prev) = current_name.take() {
+                        if is_file && !is_os_junk(Path::new(&prev)) {
+                            files.push(prev);
+                        }
+                    }
+                    current_name = Some(name.to_string());
+                    is_file = false;
+                } else if let Some(kind) = trimmed.strip_prefix("Type: ") {
+                    is_file = kind.eq_ignore_ascii_case("File");
                 }
             }
-            is_folder = false;
-            continue;
-        }
-        if let Some(p) = line.strip_prefix("Path = ") {
-            current_path = Some(p.to_string());
-        } else if let Some(f) = line.strip_prefix("Folder = ") {
-            is_folder = f.trim() == "+";
-        }
-    }
-    if let Some(p) = current_path {
-        if !is_folder && !is_os_junk(Path::new(&p)) {
-            files.push(p);
+            if let Some(name) = current_name {
+                if is_file && !is_os_junk(Path::new(&name)) {
+                    files.push(name);
+                }
+            }
+            files.sort_by(|a, b| natord::compare(a, b));
+            return Ok(files);
         }
     }
-    files.sort_by(|a, b| natord::compare(a, b));
-    Ok(files)
+
+    Err(anyhow!(
+        "Failed to list archive `{}`: {}",
+        archive_path.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
 }
 
-/// Extract a single internal file from an archive into `extract_dir`.
+/// Extract a single internal file from an archive into `extract_dir` (`7z e` with `unrar e` fallback).
 pub fn extract_single_file(
     archive_path: &Path,
     internal_path: &str,
     extract_dir: &Path,
 ) -> Result<PathBuf> {
     fs::create_dir_all(extract_dir)?;
+    let canonical = archive_path.canonicalize()?;
     let output = Command::new("7z")
         .arg("e")
+        .arg("-p")
         .arg("-aoa")
         .current_dir(extract_dir)
         .arg("-spd")
         .arg("--")
-        .arg(archive_path.canonicalize()?)
+        .arg(&canonical)
         .arg(internal_path)
         .output()
         .context("Failed to execute `7z e`")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || stdout.contains("No files to process") {
-        return Err(anyhow!(
-            "7z failed to extract `{internal_path}` from `{}`",
-            archive_path.display()
-        ));
+    let ok_7z = output.status.success() && !stdout.contains("No files to process");
+    if !ok_7z {
+        let rar_out = Command::new("unrar")
+            .arg("e")
+            .arg("-p-")
+            .arg("-y")
+            .arg("-o+")
+            .arg("-idq")
+            .current_dir(extract_dir)
+            .arg("--")
+            .arg(&canonical)
+            .arg(internal_path)
+            .output();
+        let ok_rar = rar_out.as_ref().is_ok_and(|o| o.status.success());
+        if !ok_rar {
+            return Err(anyhow!(
+                "Failed to extract `{internal_path}` from `{}`",
+                archive_path.display()
+            ));
+        }
     }
     fix_extracted_permissions(extract_dir)?;
     let base = Path::new(internal_path)
@@ -530,29 +597,44 @@ pub fn clean_extracted_dir(original_dir: &Path, cfg: &SeriesFolderConfig) -> Res
     })
 }
 
+fn collect_loose_image_dirs(
+    dir: &Path,
+    potential_dupes: &Path,
+    archives: &[PathBuf],
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let child = entry.path();
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() || is_os_junk(&child) || child == potential_dupes {
+            continue;
+        }
+        if archives.iter().any(|p| p.starts_with(&child)) {
+            collect_loose_image_dirs(&child, potential_dupes, archives, out)?;
+        } else if !list_images(&child).is_empty() {
+            out.push(child);
+        }
+    }
+    Ok(())
+}
+
 /// Select loose image folders once, without also selecting their embedded archives.
 pub fn find_inputs(root: &Path, direct_target: bool) -> Result<Vec<PathBuf>> {
-    let mut inputs = find_archives(root, ARCHIVE_EXTENSIONS);
+    let potential_dupes = root.join("potentialDupes");
+    let mut archives = find_archives(root, ARCHIVE_EXTENSIONS);
+    archives.retain(|p| !p.starts_with(&potential_dupes));
+    let mut inputs = archives.clone();
     if root.is_dir() {
         if direct_target
-            && inputs.is_empty()
+            && archives.is_empty()
             && list_images(root).iter().any(|p| p.parent() == Some(root))
         {
             return Ok(vec![root.to_owned()]);
         }
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            let dir = entry.path();
-            if entry.file_type()?.is_dir()
-                && !is_os_junk(&dir)
-                && !inputs.iter().any(|p| p.starts_with(&dir))
-                && !list_images(&dir).is_empty()
-            {
-                inputs.push(dir);
-            }
-        }
+        collect_loose_image_dirs(root, &potential_dupes, &archives, &mut inputs)?;
     }
-    inputs.retain(|p| !p.starts_with(root.join("potentialDupes")));
+    inputs.retain(|p| !p.starts_with(&potential_dupes));
     inputs.sort();
     Ok(inputs)
 }

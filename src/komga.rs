@@ -235,7 +235,9 @@ impl KomgaClient {
         let tagged = self.get_by_tag(censor_tag).await?;
 
         let mut processed = 0usize;
-        for item in tagged.series.into_iter().chain(tagged.books.into_iter()) {
+        // Process book-level tags before series-level tags so per-book overrides (e.g. `censor-2`)
+        // take precedence over broader series-level tags (e.g. `censor`).
+        for item in tagged.books.into_iter().chain(tagged.series.into_iter()) {
             let Some(offset) = match_censor_tag(&item.metadata.tags, censor_tag) else {
                 continue;
             };

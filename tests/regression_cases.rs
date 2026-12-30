@@ -530,3 +530,43 @@ fn invalid_regex_patterns_fail_cleanly() {
     assert!(compile_pattern("regex:^[(?<junk>a)(?<junk>b)").is_err());
     assert!(compile_pattern("no_template_keys_here").is_err());
 }
+
+#[test]
+fn junk_stripped_leading_folder_stays_relative_and_dot_stem_falls_back() {
+    let cfg = load_sample_config();
+    let sf = &cfg.series_folders[0];
+    let qcfg = &cfg.queue_folders[0];
+
+    // Stripping a top-level junk folder must not turn a relative path into an absolute path
+    let cleaned_rel = remove_junk("[Raw]/001.png", &sf.junk_to_filter);
+    assert!(!Path::new(&cleaned_rel).is_absolute(), "got: {cleaned_rel}");
+    assert_eq!(cleaned_rel, "./001.png");
+
+    // clean_extracted_dir handles archives whose top-level folder is stripped as junk
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("raw_book");
+    fs::create_dir_all(work.join("[Raw]")).unwrap();
+    fs::write(work.join("[Raw]/001.png"), b"fakeimg").unwrap();
+    let res = clean_extracted_dir(&work, sf).unwrap();
+    assert!(res.cleaned_dir.join("001.png").is_file());
+
+    // identify_archive keeps queue root when a top-level subfolder is stripped as junk
+    let identified = identify_archive(
+        Path::new("/queue/series/[Raw]/SampleBook v01.cbz"),
+        qcfg,
+        "/queue/series/",
+    )
+    .unwrap();
+    assert_eq!(
+        identified.metadata.series_name.as_deref(),
+        Some("SampleBook")
+    );
+    assert_eq!(identified.metadata.volume_number, Some(1));
+    assert_eq!(
+        identified.output_file_path.to_string_lossy(),
+        "/collection/シリーズ/SampleBook/SampleBook - 第01巻.cbz"
+    );
+
+    // Leading-dot stem like `..jpg` falls back to `empty.jpg` instead of `.jpg`
+    assert_eq!(comiceater::format::clean_file_name("..jpg"), "./empty.jpg");
+}

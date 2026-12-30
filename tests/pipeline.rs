@@ -679,3 +679,84 @@ fn encrypted_archive_is_rejected_without_prompting_or_removing_the_input() {
     assert!(convert_to_cbz(&path, &config(), true).is_err());
     assert!(path.is_file());
 }
+
+#[test]
+fn imagemagick_handles_wildcard_and_percent_specifiers_in_paths() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Wildcard filenames (`01*.png` alongside `011.png`) with --trimWhiteSpace
+    let wildcard_zip = tmp.path().join("Wildcard.zip");
+    let page = image("png:-");
+    fs::write(
+        &wildcard_zip,
+        zip(&[("01*.png", &page), ("011.png", &page)]),
+    )
+    .unwrap();
+    let mut trim_cfg = config();
+    trim_cfg.trim_white_space = true;
+    let out = convert_to_cbz(&wildcard_zip, &trim_cfg, true).unwrap();
+    assert_eq!(
+        list_archive_contents(&out[0]).unwrap(),
+        ["Wildcard/01*.png", "Wildcard/011.png"]
+    );
+
+    // 2. printf-style `%d` in archive name with AVIF -> WebP and --splitPages
+    let percent_zip = tmp.path().join("Book 100%d.zip");
+    let avif_page = image("avif:-");
+    fs::write(&percent_zip, zip(&[("01%d.avif", &avif_page)])).unwrap();
+    let mut webp_cfg = config();
+    webp_cfg.convert_to_webp = true;
+    webp_cfg.split_pages = true;
+    let out = convert_to_cbz(&percent_zip, &webp_cfg, true).unwrap();
+    assert_eq!(out, [tmp.path().join("Book 100%d.cbz")]);
+    assert_eq!(
+        list_archive_contents(&out[0]).unwrap(),
+        ["Book 100%d/01%d-a.webp", "Book 100%d/01%d-b.webp"]
+    );
+}
+
+#[test]
+fn find_inputs_discovers_sibling_loose_folders_next_to_archives() {
+    let tmp = tempdir().unwrap();
+    let queue = tmp.path().join("queue");
+    let series = queue.join("SeriesA");
+    let loose_vol = series.join("Vol02");
+    fs::create_dir_all(&loose_vol).unwrap();
+    let page = image("png:-");
+    fs::write(series.join("Vol01.cbz"), zip(&[("1.png", &page)])).unwrap();
+    fs::write(loose_vol.join("1.png"), &page).unwrap();
+
+    let found = find_inputs(&queue, false).unwrap();
+    assert_eq!(found, vec![series.join("Vol01.cbz"), loose_vol]);
+}
+
+#[test]
+fn cover_extraction_supports_rar_cbr_and_auto_orients_blurred_covers() {
+    let tmp = tempdir().unwrap();
+
+    // 1. RAR/CBR listing & single-file cover extraction via unrar fallback
+    let cbr = tmp.path().join("Book.cbr");
+    let page = image("png:-");
+    fs::write(&cbr, rar(&page)).unwrap();
+    assert_eq!(list_archive_contents(&cbr).unwrap(), ["page.png"]);
+    let scratch = tmp.path().join("scratch");
+    let cbr_cover = cbr.with_extension("png");
+    extract_and_censor_cover(&cbr, 0, &scratch, &cbr_cover).unwrap();
+    assert!(fs::read(&cbr_cover).unwrap().starts_with(b"\x89PNG"));
+
+    // 2. EXIF-rotated cover (21x10 with orientation 6 -> 10x21 after auto-orient) blurred with offset 0
+    let mut rotated = image("jpg:-");
+    let app1 =
+        b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    rotated.splice(2..2, app1.iter().copied());
+    let cbz = tmp.path().join("Rotated.cbz");
+    fs::write(&cbz, zip(&[("001.jpg", &rotated)])).unwrap();
+    let rot_cover = cbz.with_extension("png");
+    extract_and_censor_cover(&cbz, 0, &scratch, &rot_cover).unwrap();
+    let size = Command::new("identify")
+        .args(["-format", "%wx%h"])
+        .arg(&rot_cover)
+        .output()
+        .unwrap();
+    assert_eq!(size.stdout, b"10x21");
+}

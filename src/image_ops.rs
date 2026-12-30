@@ -1,3 +1,4 @@
+use crate::archive::move_file;
 use crate::utils::is_os_junk;
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashSet;
@@ -10,6 +11,40 @@ use walkdir::WalkDir;
 pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "tiff", "tif", "mng", "bmp", "avif",
 ];
+
+fn safe_image_ext(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "img".to_string())
+}
+
+fn create_safe_im_dir() -> Result<tempfile::TempDir> {
+    // Isolate ImageMagick paths in a clean ASCII temp directory so wildcards (`*`, `?`, `[...]`),
+    // `printf` specifiers (`%d`), `@` indirection, or `:` prefixes in archive/page names are never interpreted.
+    tempfile::Builder::new()
+        .prefix("comiceater-im-")
+        .tempdir()
+        .context("Failed to create temporary directory for ImageMagick")
+}
+
+fn stage_im_input(source: &Path, dir: &Path, stem: &str) -> Result<PathBuf> {
+    let staged = dir.join(format!("{stem}.{}", safe_image_ext(source)));
+    if fs::hard_link(source, &staged).is_err() {
+        fs::copy(source, &staged).with_context(|| {
+            format!(
+                "Failed to stage image `{}` for ImageMagick",
+                source.display()
+            )
+        })?;
+    }
+    Ok(staged)
+}
 
 pub fn list_images(dir: &Path) -> Vec<PathBuf> {
     let ext_set: HashSet<&str> = SUPPORTED_IMAGE_EXTENSIONS.iter().copied().collect();
@@ -30,9 +65,11 @@ pub fn list_images(dir: &Path) -> Vec<PathBuf> {
 
 /// Validate a single image with ImageMagick `identify -regard-warnings`.
 pub fn validate_image(image_path: &Path) -> Result<()> {
+    let tmp = create_safe_im_dir()?;
+    let safe_in = stage_im_input(image_path, tmp.path(), "input")?;
     let output = Command::new("identify")
         .arg("-regard-warnings")
-        .arg(image_path)
+        .arg(&safe_in)
         .output()
         .context("Failed to execute ImageMagick `identify`")?;
     if !output.status.success() {
@@ -86,12 +123,15 @@ pub fn convert_avif_to_webp(dir: &Path) -> Result<usize> {
             "WebP page already exists: {}",
             output_path.display()
         );
+        let tmp = create_safe_im_dir()?;
+        let safe_in = stage_im_input(&img, tmp.path(), "input")?;
+        let safe_out = tmp.path().join("output.webp");
         let status = Command::new("convert")
-            .arg(&img)
+            .arg(&safe_in)
             .arg("-auto-orient")
             .arg("-define")
             .arg(format!("webp:target-size={target_size}"))
-            .arg(&output_path)
+            .arg(&safe_out)
             .output()
             .context("Failed to execute ImageMagick `convert` for AVIF->WebP")?;
         if !status.status.success() {
@@ -101,7 +141,8 @@ pub fn convert_avif_to_webp(dir: &Path) -> Result<usize> {
                 String::from_utf8_lossy(&status.stderr).trim()
             ));
         }
-        validate_image(&output_path)?;
+        validate_image(&safe_out)?;
+        move_file(&safe_out, &output_path, false)?;
         fs::remove_file(&img)?;
         converted += 1;
     }
@@ -116,8 +157,12 @@ pub fn convert_avif_to_webp(dir: &Path) -> Result<usize> {
 
 /// Blur/censor a cover image into PNG format (matching `createBlurredImage` in `lib/image.js`).
 pub fn censor_cover_image(image_path: &Path, output_png: &Path) -> Result<()> {
+    let tmp = create_safe_im_dir()?;
+    let safe_in = stage_im_input(image_path, tmp.path(), "input")?;
+    let safe_out = tmp.path().join("output.png");
     let output = Command::new("convert")
-        .arg(image_path)
+        .arg(&safe_in)
+        .arg("-auto-orient")
         .arg("-blur")
         .arg("200x200")
         .arg("+noise")
@@ -134,7 +179,7 @@ pub fn censor_cover_image(image_path: &Path, output_png: &Path) -> Result<()> {
         ])
         .arg("-blur")
         .arg("20x20")
-        .arg(output_png)
+        .arg(&safe_out)
         .output()
         .context("Failed to execute ImageMagick `convert` for cover censoring")?;
     if !output.status.success() {
@@ -144,6 +189,7 @@ pub fn censor_cover_image(image_path: &Path, output_png: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
+    move_file(&safe_out, output_png, true)?;
     Ok(())
 }
 
@@ -155,32 +201,43 @@ pub fn enhance_images(dir: &Path, cfg: &crate::config::SeriesFolderConfig) -> Re
     }
     let mut pages = Vec::new();
     for path in list_images(dir) {
-        let mut command = Command::new("convert");
-        command.arg(&path).arg("-auto-orient");
-        if cfg.trim_white_space {
-            command.args(["-trim", "+repage"]);
-        }
-        if cfg.upscale {
-            command.args(["-filter", "Lanczos", "-resize", "200%"]);
-        }
+        let tmp = create_safe_im_dir()?;
+        let ext = safe_image_ext(&path);
+        let safe_in = stage_im_input(&path, tmp.path(), "input")?;
+        let safe_out = tmp.path().join(format!("output.{ext}"));
+        let mut measure_target = safe_in.clone();
+
         if cfg.upscale || cfg.trim_white_space {
-            let output = command.arg(&path).output()?;
+            let mut command = Command::new("convert");
+            command.arg(&safe_in).arg("-auto-orient");
+            if cfg.trim_white_space {
+                command.args(["-trim", "+repage"]);
+            }
+            if cfg.upscale {
+                command.args(["-filter", "Lanczos", "-resize", "200%"]);
+            }
+            let output = command.arg(&safe_out).output()?;
             anyhow::ensure!(
                 output.status.success(),
                 "Image transformation failed for {}: {}",
                 path.display(),
                 String::from_utf8_lossy(&output.stderr)
             );
+            validate_image(&safe_out)?;
+            measure_target = safe_out.clone();
         }
         if cfg.split_pages {
             let output = Command::new("convert")
-                .arg(&path)
+                .arg(&measure_target)
                 .args(["-auto-orient", "-format", "%w %h", "info:"])
                 .output()?;
             anyhow::ensure!(output.status.success(), "Cannot measure {}", path.display());
             let size = std::str::from_utf8(&output.stdout)?;
             let (w, h) = size.split_once(' ').context("Missing page dimensions")?;
-            pages.push((path, w.parse::<u32>()?, h.parse::<u32>()?));
+            pages.push((path.clone(), w.parse::<u32>()?, h.parse::<u32>()?));
+        }
+        if cfg.upscale || cfg.trim_white_space {
+            move_file(&safe_out, &path, true)?;
         }
     }
     if pages.is_empty() {
@@ -195,9 +252,13 @@ pub fn enhance_images(dir: &Path, cfg: &crate::config::SeriesFolderConfig) -> Re
         {
             continue;
         }
+        let tmp = create_safe_im_dir()?;
+        let ext = safe_image_ext(&path);
+        let safe_in = stage_im_input(&path, tmp.path(), "input")?;
+        let file = crate::utils::get_path_data(&path.to_string_lossy());
+        let mut staged_parts = Vec::with_capacity(2);
         // Read right to left and retain the extra pixel on odd-width spreads.
         for (suffix, width, x) in [("a", w - w / 2, w / 2), ("b", w / 2, 0)] {
-            let file = crate::utils::get_path_data(&path.to_string_lossy());
             let target = path.with_file_name(crate::utils::clamp_filename_bytes(
                 &file.file_name,
                 &format!("-{suffix}{}", file.ext),
@@ -207,22 +268,27 @@ pub fn enhance_images(dir: &Path, cfg: &crate::config::SeriesFolderConfig) -> Re
                 "Split page already exists: {}",
                 target.display()
             );
+            let safe_part = tmp.path().join(format!("part-{suffix}.{ext}"));
             let result = Command::new("convert")
-                .arg(&path)
+                .arg(&safe_in)
                 .args([
                     "-auto-orient",
                     "-crop",
                     &format!("{width}x{h}+{x}+0"),
                     "+repage",
                 ])
-                .arg(&target)
+                .arg(&safe_part)
                 .output()?;
             anyhow::ensure!(
                 result.status.success(),
                 "Failed to split {}",
                 path.display()
             );
-            validate_image(&target)?;
+            validate_image(&safe_part)?;
+            staged_parts.push((safe_part, target));
+        }
+        for (safe_part, target) in staged_parts {
+            move_file(&safe_part, &target, false)?;
         }
         fs::remove_file(path)?;
     }

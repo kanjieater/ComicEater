@@ -91,12 +91,14 @@ pub fn clean_file_name(normalized_input: &str) -> String {
     let pd = get_path_data(normalized_input);
     let d = pd.dir.trim();
     let d = if d.is_empty() { if_empty } else { d };
-    let mut f = pd.file_name.trim().to_string();
+    let mut f = pd
+        .file_name
+        .trim()
+        .trim_start_matches('.')
+        .trim()
+        .to_string();
     if f.is_empty() {
         f = if_empty.to_string();
-    }
-    if f.starts_with('.') {
-        f = f[1..].to_string();
     }
     let clean_d = d
         .split('/')
@@ -116,6 +118,8 @@ pub fn clean_file_name(normalized_input: &str) -> String {
 
 /// Strip configured junk substrings, normalize spaces & full/half-width & NFC, and clean path segments.
 pub fn remove_junk(input: &str, junk_to_filter: &[String]) -> String {
+    let was_absolute = input.starts_with('/');
+    let had_trailing_slash = input.ends_with('/') && input.len() > 1;
     let mut cleaned = input.to_string();
     let filter_underscore = junk_to_filter.iter().any(|j| j == "_");
     let filter_double_space = junk_to_filter.iter().any(|j| j == "  ");
@@ -139,7 +143,22 @@ pub fn remove_junk(input: &str, junk_to_filter: &[String]) -> String {
         let re = MULTI_SPACE.get_or_init(|| Regex::new(r" +").unwrap());
         cleaned = re.replace_all(&cleaned, " ").into_owned();
     }
-    clean_file_name(&cleaned)
+    // Collapse empty segments left when an entire directory name was stripped as junk,
+    // without ever turning a relative path into an absolute path.
+    let segments: Vec<&str> = cleaned
+        .split('/')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut rebuilt = if was_absolute {
+        format!("/{}", segments.join("/"))
+    } else {
+        segments.join("/")
+    };
+    if had_trailing_slash && !rebuilt.is_empty() && !rebuilt.ends_with('/') {
+        rebuilt.push('/');
+    }
+    clean_file_name(&rebuilt)
 }
 
 pub fn apply_template(template: &str, data: &HashMap<String, String>) -> Option<String> {

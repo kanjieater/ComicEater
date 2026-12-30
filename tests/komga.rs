@@ -495,3 +495,70 @@ fn match_censor_tag_and_offset_ignore_false_positives() {
         2
     );
 }
+
+#[tokio::test]
+async fn book_level_tag_offset_takes_precedence_over_series_level_tag() {
+    let tmp = tempdir().unwrap();
+    let series_dir = tmp.path().join("SeriesOverride");
+    fs::create_dir_all(&series_dir).unwrap();
+
+    // Distinct dimensions so we can distinguish page 1 (24x32) vs page 2 (40x16)
+    let page1 = sample_image("red");
+    let page2 = Command::new("convert")
+        .args(["-size", "40x16", "xc:blue", "png:-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let cbz = make_cbz(&[("001.png", &page1), ("002.png", &page2)]);
+    let vol1 = series_dir.join("vol1.cbz");
+    let vol2 = series_dir.join("vol2.cbz");
+    fs::write(&vol1, &cbz).unwrap();
+    fs::write(&vol2, &cbz).unwrap();
+
+    let series_dir_str = series_dir.to_string_lossy().into_owned();
+    let vol2_str = vol2.to_string_lossy().into_owned();
+
+    let (base_url, _) =
+        spawn_mock_komga(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/v1/series/list") => MockResponse::json(
+                200,
+                json!({
+                    "content": [
+                        { "id": "s1", "url": series_dir_str, "metadata": { "tags": ["censor"] } }
+                    ],
+                    "last": true
+                }),
+            ),
+            ("POST", "/api/v1/books/list") => MockResponse::json(
+                200,
+                json!({
+                    "content": [
+                        { "id": "b2", "url": vol2_str, "metadata": { "tags": ["censor-2"] } }
+                    ],
+                    "last": true
+                }),
+            ),
+            _ => MockResponse::json(404, json!({})),
+        })
+        .await;
+
+    let client = test_client(base_url);
+    let processed = client
+        .handle_tagged_covers(&tmp.path().join("tmp-covers"))
+        .await
+        .unwrap();
+    assert_eq!(processed, 2);
+
+    let dim = |path: &std::path::Path| {
+        let out = Command::new("identify")
+            .args(["-format", "%wx%h"])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // vol1 inherits series `censor` (offset 0 -> page 1, 24x32)
+    assert_eq!(dim(&vol1.with_extension("png")), "24x32");
+    // vol2 overrides with book `censor-2` (offset 2 -> page 2, 40x16)
+    assert_eq!(dim(&vol2.with_extension("png")), "40x16");
+}
