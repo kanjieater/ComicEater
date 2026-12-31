@@ -1,5 +1,5 @@
-.env
-build/
-.vscode/
-coverage/
-.yarn
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**

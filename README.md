@@ -1,26 +1,26 @@
 # ComicEater
-A collection of utilities for comic book archive management. Currently this is in alpha testing (AKA perfectly stable for me but YMMV).
+ComicEater organizes comic and magazine archives for Komga. The Rust CLI runs on Linux or in Docker.
 
 <img src="https://i.imgur.com/wUoSO0C.png" width="150"/>
 
-Including the following:
+## Features
 - Supports Rar, Rar5, Zip, 7z, CBZ, CBR, CB7
 - Verify archives aren't corrupt using 7Zip
 - Verify images aren't corrupt using ImageMagick
-- Option to upscale comic books with machine learning to higher resolutions using waifu2x-ncnn-vulkan
+- Option to upscale comic books to twice their original dimensions with ImageMagick
 - Option to remove white space on margins
 - Option to split double pages into individual pages
 - Download metadata (from sources like AniList)
-- Download covers for use in Komga
+- Create PNG sidecars from pages in Komga-tagged archives
 - Converts all of your archives to the standard CBZ, comic book zip format
 - Rename and group files according to downloaded metadata
 - Split nested archives into individual archives
-- Intelligently split archives based on volume count, eg a single archive named Jojo v1-3 could be split into 3 separate archives
+- Intelligently split archives based on volume count, eg a single archive named Example v1-3 could be split into 3 separate archives
 - Convert a folder of images into an archive - intelligently splitting them according to their volume number
 - Easy to understand pattern matching to standardize naming across your library
-- Conversion of archives into individual folders so they can be be recognized as a series in Komga
-- Removes distributer bloat, like url file links to their site
-- Supports a Queue folder that can be used to automatically convert archives on a chron job
+- Conversion of archives into individual folders so they can be recognized as a series in Komga
+- Removes unwanted files such as distributor shortcuts
+- Supports a Queue folder that can be used to automatically convert archives on a cron job
 - Moves failed conversions to a maintenance folder so you can manually fix and rerun any failed jobs
 <!-- - Records file history inside the archive as `ComicEater.json` to show what it was renamed from, split from, etc. and for future possibilities, like reverting changes -->
 
@@ -37,7 +37,9 @@ Including the following:
 * [Config](#config)
 
 # Examples
-## Upscale before and after:
+## Upscale before and after
+
+These screenshots show the original Windows workflow. The Rust upscaler uses Lanczos interpolation and produces different results.
 
 <img src="https://i.imgur.com/xKXGaoD.jpg" width="200"> <img src="https://i.imgur.com/cIAFrjJ.png" width="400">
 
@@ -51,15 +53,15 @@ For a more accurate comparison view [here](https://imgsli.com/NzQ1Njk).
 
 <img src="https://i.imgur.com/Lk0HvaC.jpg" width="400">
 
-It keeps the inner margin in tact, to indicate which page is the inner book binding. [Here](https://twitter.com/kanjieater/status/1299776511252353031)'s an inner book binding example I tweeted about.
+The split places the right page first. [Here](https://twitter.com/kanjieater/status/1299776511252353031)'s an inner book binding example I tweeted about.
 
 <img src="https://i.imgur.com/SLGLBOR.jpg" width="200">&nbsp;<img src="https://i.imgur.com/BI3tY8h.jpg" width="200">
 
 ## Converts nested archives
-Original archive:
+Original archive
 <img src="https://i.imgur.com/asRv5B8.png" width="200">
 
-Split archive with downloaded covers:
+Split archive with covers from the legacy downloader
 
 <img src="https://i.imgur.com/p9cYOza.png" width="800">
 
@@ -89,233 +91,150 @@ If you find my tools useful please consider supporting via Patreon.
 
 <a href="https://www.patreon.com/kanjieater" rel="nofollow"><img src="https://i.imgur.com/VCTLqLj.png"></a>
 
-
-
-
-
 # Install
-The apps current state requires both Windows and WSL.
 
-The app currently only supports being run from the source code, though I'm open to pull-requests to dockerize it or remove the windows dependency. All dependencies are WSL specific, but all paths are input as Windows paths for convenience.
-
-The base functionality requires the following to be installed:
-
-`sudo apt-get install p7zip imagemagick unrar`
-
-Also make sure the version of Node.js specified in the `.nvmrc ` (found in the project root) is installed. Currently this is `16.6.2`. I recommend using [nvm](https://github.com/nvm-sh/nvm).
-
-Install `yarn`:
-
-`npm install --global yarn`
-
-In the project root folder execute:
-
-`yarn`
-
-### Cover Image Fetching
-Puppeteer is also an internal requirement for downloading cover images, so your system may require additional dependencies. On Ubuntu 20.04 i had to install these:
-
-`sudo apt install -y libx11-xcb1 libxcomposite1 libxcursor1 libxdamage1 libxi-dev libxtst-dev libnss3 libcups2 libxss1 libxrandr2 libasound2 libatk1.0-0 libatk-bridge2.0-0 libpangocairo-1.0-0 libgtk-3-0 libgbm1`
+Build with `cargo build --release --locked` on Linux using Rust 1.90, or use the Docker commands below. A native install needs `7z`, `unrar`, and ImageMagick's `convert` and `identify` on PATH. The container includes these tools, uses C.UTF-8 and runs as UID and GID 1000.
 
 ### AVIF Support
 
-You need ImageMagick `convert --version | grep -i heic` to show `heic` in the delegates list. This was a pain to setup, but if you follow these instructions on a modern version of Ubuntu you might get it working too.
-https://stackoverflow.com/a/66116056
+Check that `convert -version` lists HEIC and WebP. Set `convertToWebp: true` to transcode AVIF pages during conversion. Other page formats retain their original bytes unless you request an enhancement.
 
-In addition if you want WEBP support, you might have to run
-`sudo apt install build-essential pkg-config webp libwebp-dev libwebp7` before the commands listed in that stackoverflow post. `convert --version` has to have your image formats listed, including webp if you want to be able to use webp files in your comics.
-
-If you're building imagemagick from source you also have to install these other libraries to get jpg working 🫠
-https://gist.github.com/nickferrando/fb0a44d707c8c3efd92dedd0f79d2911
 ### Customize your config file
-I highly recommend reading through the [#config] section and then downloading [my config](https://gist.github.com/kanjieater/e617a0f370edf25e0f947a25d67ba8ec), and adjust it as needed. This is the only part you should have to use your brain on ;).
 
-You can now run any of the commands below from WSL!
+Use paths visible inside the container. Keep a backup and run the preview on copies before processing a queue.
 
-## Warning
+## Try it on a copy
 
-- ~~I recommend running the commands from `bash`, not `zsh`, as `zsh` can crash WSL when run for long periods with a lot of text output.~~ It is 2023 and I no longer believe this to be the case.
-- Make sure you have a backup of any archives you put in your queueFolders. I've run this with ~~hundreds~~ thousands of archives now, so it does work well, but there could be bugs. I make no guarantees it will work well for you.
+Use an empty working directory with copies of a few books. A successful maintenance run moves files and replaces converted inputs. The queue, library, and maintenance folders should be separate directories. The config directory must be writable for the maintenance lock.
+
+Save this example as `sample/ComicEater.yml` and put a copy of `Example v02.zip` or an image folder named `Example v02` in `sample/inbox`.
+
+```yaml
+seriesFolders:
+  - seriesRoot: /data/library
+    queueFolders: [/data/inbox]
+    maintenanceFolder: /data/maintenance
+    folderPatterns: ['{{seriesName}}/**/*']
+    filePatterns:
+      - '{{seriesName}} v{{volumeNumber}}'
+      - '{{volumeNumber}}'
+      - '{{seriesName}}'
+    titleNamingConventions:
+      - '{{seriesName}} Vol. {{volumeNumber}}'
+      - '{{fileName}}'
+    outputNamingConventions:
+      - '{{seriesRoot}}{{seriesName}}/{{seriesName}} v{{volumeRange}}'
+      - '{{seriesRoot}}{{seriesName}}/{{seriesName}} v{{volumeNumber}}{{volumeVariant}}'
+      - '{{seriesRoot}}{{seriesName}}/{{seriesName}} v{{volumeNumber}}'
+      - '{{seriesRoot}}{{fileName}}/{{fileName}}'
+defaults:
+  volumeNumberZeroPadding: 2
+  splitAuthorsBy: ['×', '・']
+  joinAuthorsBy: '・'
+  convertToWebp: true
+  filesToAllow: [ComicInfo.xml, ComicEater.json]
+  filesToDeleteWithExtensions: [url, ini]
+  junkToFilter: ['_', '  ']
+```
+
+From the repository root, build the image and preview the configured names.
+
+```sh
+docker build -t comiceater:local .
+docker run --rm --network none -v "$PWD/sample:/data" comiceater:local \
+  --configFile /data/ComicEater.yml --validateConfig -vv
+docker run --rm --network none -v "$PWD/sample:/data" comiceater:local \
+  --configFile /data/ComicEater.yml --suggestNaming --offline -vv
+```
+
+Replace `--suggestNaming` with `--maintainCollection` to process the copies. The example produces `sample/library/Example/Example v02.cbz`. Preview shows the current extension because no conversion runs during a preview. A larger synthetic configuration lives in [the test fixtures](tests/fixtures/ComicEater.sample.yml).
 
 # Commands
-# CLI Logging
-You can use the `-v` command with any command to change the log level. Move v's is more verbose. I recommend running all commands with `-vv` to see `info` logging, so you can see how many succeeded and at what steps.
 
-Error's should always be logged.
+| Option | Behavior |
+| --- | --- |
+| `--maintainCollection` | Wait for stable queues, stage inputs, convert, identify, and organize. |
+| `--convertToSeries` | Stage and organize existing files without recompressing pages. |
+| `--suggestNaming -vv` | Show proposed names without moving files. Use `--offline` to skip AniList. |
+| `--convertToCBZ PATH` | Convert a file, loose image folder, or directory of books in place with the first series configuration. |
+| `--setMetaData [PATH]` | Update embedded ComicEater.json and ComicInfo.xml in ZIP or CBZ files. Defaults to configured queues. A supplied path uses the first series configuration. |
+| `--showArchives PATH` | Print the archive paths as JSON and write showArchives.json in the current directory. |
+| `--validateConfig -vv` | Check YAML, template patterns, and named regular expressions. |
+| `--komga` | Request library scans using the configured Komga endpoint. |
 
-`-v`: Shows `WARN` level
+Verbosity increases from errors to warnings, information, and debug output with `-v`, `-vv`, and `-vvv`. Camel-case flags also accept kebab-case aliases. Pass Komga settings through `CE_BASE_URL`, `CE_USERNAME`, and `CE_PASSWORD` or a local environment file. Avoid storing credentials in configuration examples. The standalone Komga command needs network access. Explicit `--offline` skips automatic Komga calls during maintenance.
 
-`-vv`: Shows `INFO` level
+## CLI Logging
 
-`-vvv`: Shows `DEBUG` level
+Use `-vv` for progress. A failed conversion causes a nonzero exit even when other books finish successfully.
 
 # Maintain Collection
-## Description
-It convert archives from the `seriesFolders`'s `queueFolders` to CBZ's. Then converts them to series and updates their metadata.
-### Option
-`--configFile`
-`--maintainCollection`
-`--offline`: Don't download metadata or use downloaded metadata for file renaming
 
-Download Cover options are also valid.
+`comiceater -vv --configFile ./ComicEater.yml --maintainCollection --offline`
 
-Enhancement options are also valid.
+The command waits for stable inputs, stages the queue, converts archives and loose pages, then applies the configured naming rules. Online runs may query AniList and process Komga cover tags and library scans. The command leaves embedded metadata updates to `--setMetaData`.
 
-### Template
-`yarn main --configFile "<configFile>" --maintainCollection`
-### Example
-`yarn main -vv --configFile "W:\Collection\ComicEater.test.yml" --maintainCollection`
+## Convert to CBZ Flow
 
-
-### Flow
-1. ☑ Get all archives at `queueFolders` and move them to the `maintenanceFolders`
-1. ☑ Convert them to CBZ (See the `Convert to CBZ Flow`)
-1. ☑ Use `folderPatterns` to gather metadata from the folder about the files
-1. ☑ Use the `filePatterns` to gather data about the files
-1. ☑ Search remote sources for any additional metadata
-1. ☑ Download Covers
-
-
-#### Convert to CBZ Flow
-1. ☑ Get all archives from the path (if `maintainCollection`, this will be your queueFolders)
-1. ☑ Get all image folders in path
-1. ☑ Test that the archives are valid archives with `7z t`
-1. ☑ Get `volumeRange` from `filePatterns` to infer if multiple volumes are present
-1. ☑ Extract archive in current directory
-1. ☑ Recursively check for nested archives, and apply each of the following steps to each archive.
-1. ☑ Remove archive distributer bloat per user config (links to tracker etc.)
-1. ☑ Validate that there are images present in extracted archives
-1. ☑ Validate that images are valid using ImageMagick by doing a transform to a 5x5 image - Currently requires writing them to a `/tmp/` directory that is automatically cleaned up after the test is run
-1. ☑ If multiple volumes are present, see if the parent of the image containing subfolder count matches, and if it does, consider each subfolder as a separate volume
-1. ☑ If `--trimWhiteSpace` is present, run trim through imagemagick
-1. If `--upscale` is present, run the content through waifu2x
-1. ☑ If `--splitPages` is present, cut each page into two
-1. ☑ Repack images
-1. ☑ If nested archives exist, flatten all nested archives in place of the original
-1. ☑ If there were no errors, remove the extracted working directory
-
+1. Validate the archive with 7-Zip or UnRAR and extract it into a temporary folder. For RAR 4 names without Unicode metadata, the Japanese fallback assumes CP932 when the name is invalid UTF-8.
+2. Remove configured junk and reject collisions between cleaned names. Process nested archives recursively.
+3. Check the pages with ImageMagick and apply any requested enhancements. Split a volume range only if all expected numbers are present and all pages belong to those volumes.
+4. Write and test the CBZ before replacing the input. Repeated conversion avoids adding another identical top-level folder.
 
 # Convert to Series
-## Description
-This is useful for when your archives have already been validated but you want to manually change a series title (maybe it downloaded the wrong one off Anilist). It moves CBZ's to Series folders and update their metadata based on local file and folder patterns. Your archives must already be valid CBZs.
-### Option
-`--configFile`
 
-`--convertToSeries`
+`comiceater -vv --configFile ./ComicEater.yml --convertToSeries --offline`
 
-`--offline`
-
-Download Cover options are also valid.
-
-### Example
-`yarn main -vv --configFile 'W:\Collection\ComicEater.yml' --convertToSeries`
-
-### Flow
-1. ☑ Get all archives at `queueFolders` path and move them to the `maintenanceFolders`
-1. ☑ Infer each seriesRoot level archives series from file if no existing metadata
-1. ☑ Get metadata from remote sources
-1. ☑ Name the series according to the available metadata
-1. ☑ Put archives in their seriesRoot series folder according to the config
-1. ☑ Rename the archive according to the metadata and configuration rules
-1. ☑ Download images for each volume and place in the series folder
+Stage and rename existing archives without re-encoding pages. The command infers metadata from the file and folder names, optionally looks up the series on AniList, then moves each archive to its configured destination.
 
 # Suggest Naming
-## Description
-This makes no changes to archives. This is useful for when you want to see what ComicEater would rename your archive to. Currently, it won't be able to predict how nested archives or volumes would be extracted.
-### Option
-`--configFile`
 
-`--convertToSeries`
+`comiceater -vv --configFile ./ComicEater.yml --suggestNaming --offline`
 
-`--offline`
-
-Download Cover options are also valid.
-
-### Example
-`yarn main -vv --configFile 'W:\Collection\ComicEater.yml' --suggestNaming`
+Preview the current input names without moving files. A preview cannot predict how extracted nested archives and volume folders will split.
 
 # Download Covers
-## Description
-Downloads covers for each volume and places it in the series
-### Option
-`--downloadCover` Expects a path. If none is given, then it will use the series path of each individual series in the job.
-`--coverQuery "site:bookmeter.com 血界戦線 -Back"`
 
-Sometimes it may download the wrong series image even with the validation. For instance the sequel to the manga `血界戦線`, is `血界戦線 back 2 back`. `血界戦線` is still in the name and considered valid. If you want to ignore the sequel you manually run `--coverQuery "site:bookmeter.com 血界戦線 -Back"`. Google will then exclude the sequels results containing `Back`.
+The Rust build supports local Komga cover sidecars. Configure `defaults.komga.censorTag` with a tag such as `cover`. An unnumbered tag blurs the first supported page. A tag such as `cover-2` selects the second page. Komga paths must be accessible to the process.
 
-`--noCoverValidate`
-
-Sometimes the validation will fail if a manga is named something like BEASTARS, but google only found results containing ビースターズ. If you know the query will work, then you can use the `--noCoverValidate` to force the first image found in Google's results to be downloaded.
-
-### Example
-`yarn main -vv --configFile 'W:\Collection\ComicEater.yml' --getCovers --downloadCover "W:\Collection\シリーズ"`
-
-
-### Flow
-1. ☑ Get all archives at `queueFolders` path
-1. ☑ Get metadata from online sources and local sources
-1. ☑ Query using `coverQuery`. This defaults to `<volumeNumber> <seriesName> <authors> site:bookmeter.com` (You can see this result for yourself on Google Images)
-1. ☑ If `--noCoverValidate` is not present, then validate that the cover's title on Google Images has the correct volume number and series name is present
-1. ☑ Downloads the cover to the `--downloadCover` path with the same name as the volume
-
-
+The legacy Google Images workflow used `--getCovers --downloadCover ./books`, an optional `--coverQuery "site:bookmeter.com Example"`, and `--noCoverValidate`. External search is unavailable in this build. Explicit search requests fail and automatic downloads are skipped with a warning when online.
 
 # Enhancement Options
+
 ## Upscale
-### Option
-`--upscale`
-### Description
-Runs waifu2x on all images in the archive, and repacks then with their upscaled version. Currently supports `-n 2 -s 2`, a setting of 2 denoise level and 2x scale factor. See [here](https://github.com/nihui/waifu2x-ncnn-vulkan) for more details.
-### Setup
-Currently, upscaling relies on having `waifu2x-ncnn-vulkan.exe` on your path. You can get the most recent release from [here](https://github.com/nihui/waifu2x-ncnn-vulkan/releases).
 
-I recommend first trying that a command to waifu2x works, something like this:
-
-`waifu2x-ncnn-vulkan.exe -i "W:\\Collection\\SomeFolderWithImages" -o "W:\\Collection\\SomeOutputFolder\\" -n 2 -s 2`
-
-NOTE: This program will run as fast as your hardware. It's best if you can confirm it's using your GPU.
-
-If you can get this command working with `waifu2x-ncnn-vulkan.exe` on your path, the WSL app can call out to it.
-
+`--upscale` doubles each dimension using ImageMagick's Lanczos filter. The original waifu2x example above used a Windows GPU executable.
 
 ## Trim White Space
-### Option
-`--trimWhiteSpace`
 
-Trims white space using GraphicsMagick's trim option. It uses a fuzz factor of `10` so that border colors that are roughly the same color can be properly trimmed. See [here](http://www.graphicsmagick.org/GraphicsMagick.html#details-trim) for more details.
+`--trimWhiteSpace` trims borders with 30% color tolerance.
 
 ## Split Double Pages
-### Option
-`--splitPages`
 
-Cut's pages in half. If Trim White Space option is included, it will wait until after the trim is done. Assumes right to left currently.
+`--splitPages` splits landscape pages close to the average page dimensions, right half first. Trimming and scaling run before splitting.
 
 # Setting Metadata
-## Description
-Meta data is no longer persisted to the archives. Instead use something more flexible like SND's KOMF.
 
-Inside the app there are 3 ways of thinking about metadata.
-1. metadata about the archive itself (History)
-1. metadata about the content (Series, Volume, etc.)
-1. metadata about the pipelines progress (Context: Internal runtime info of the pipelines "saga" work)
-<!-- Only the Archive metadata & Content metadata get persisted to the archive. Though pieces of the Context metadata may be embedded inside of History in order to allow for "rollbacks". -->
+`comiceater -vv --configFile ./ComicEater.yml --setMetaData ./books`
+
+This updates ComicInfo.xml and ComicEater.json in ZIP and CBZ archives. The writer preserves existing JSON history and unknown fields and records a timestamped action. New history entries omit the runtime configuration. A supplied path uses the first series configuration.
 
 # Config
-## Descriptions
-Every time you run a command you give the app a `.yml` config file. I personally use one for automated things that I run on a nightly automated task (like converting weekly subscription magazines automatically), and a second config file for manual runs.
 
-There's a lot here, so the easiest way to understand it is to read this, then spend less than 10 mins, trying to understand my real config [here](https://gist.github.com/kanjieater/e617a0f370edf25e0f947a25d67ba8ec). If you have difficulty still you can ask for help on discord.
+## Descriptions
+
+Each series folder has its own queue, library destination and ordered patterns. Lists concatenate in order from the folder, then `defaults.seriesFolders`, then `defaults`. Later scalar settings take precedence. CLI settings override the file. Each `seriesMapping` rule accepts one alias or a list. The first matching YAML rule wins even if a later alias is longer.
 
 ## Patterns
 The pattern matching uses the double curly brace syntax `{{metaDataVariableName}}` as a way to indicate where metadata is at.
 The pattern matching also uses [glob](https://en.wikipedia.org/wiki/Glob_(programming))-like syntax to allow for subfolder matching. (I never use more than one folder level deep though personally). So something like `{{seriesName}}/**/*` matches the top level folder name as the `seriesName`, and no sub-folders would be used in the metadata.
 ### Getting Metadata
 The `folderPatterns` and `filePatterns` use custom pattern matching to know how to infer metadata from your file names and folders. They use an ordered list, and will take the top pattern it can match with all variables in the pattern.
-So if you a file named `[Bob] MyManga v01`, and file patterns of
-- `"VerySpecifcPattern[{{authors}}] {{seriesName}} {{volumeNumber}}"`
+So if you have a file named `[Bob] MyManga v01`, and file patterns of
+- `"VerySpecificPattern[{{authors}}] {{seriesName}} {{volumeNumber}}"`
 - `"[{{authors}}] {{seriesName}} v{{volumeNumber}}"`
 - `"{{seriesName}}"`
-It will automatically infer the author is Bob and the series name should be MyManga, and it contains the first volume.Since the top pattern would not match, it would ignore it (VerySpecificPattern wasn't found in the file name `[Bob] MyManga v01`). Since the `[]` of the `authors` pattern and the space before teh `seriesName` and the `v` of the `volumeNumber` were present it matched the second pattern.
+It will automatically infer the author is Bob and the series name should be MyManga, and it contains the first volume. Since the top pattern would not match, it would ignore it (VerySpecificPattern wasn't found in the file name `[Bob] MyManga v01`). Since the `[]` of the `authors` pattern and the space before the `seriesName` and the `v` of the `volumeNumber` were present it matched the second pattern.
 
 If instead the file had been named `Bob's standalone Manga`, it would match the third pattern, giving it a series name of `Bob's standalone Manga`. The author would not be inferred, and the volume number would also be unknown.
 
@@ -332,106 +251,37 @@ The second pattern would be matched if a volume had a single letter after it, as
 The last case would be a fallback to keeping whatever the files original name was, in case the other metadata variables couldn't be found.
 
 ### Recognized Metadata variables
-#### Input and Output metadata Variables
-- `{{authors}}` : the default author will be assumed to be the writer in Komga metadata. They will be split by `splitAuthorsBy`, so `Bob・KanjiEater` could be split into two separate authors: Bob & Kanjieater.
-- `{{volumeNumber}}`: Runs it through various validation checks to assure it's actually a number, and also extracts a `volumeVariant`, which is at most one letter attached to the volume number. It can also recognize volume ranges, eg `c2-5`. Chapters and volumes are used without distinction currently.
-- `{{publishYear}}`: Any characters
-- `{{publishMonth}}`: Any characters
-- `{{publishDate}}`: Any characters
-#### Output only
-- `{{seriesRoot}}`: The folder from the `seriesRoot`
-- `{{fileName}}`: The original file name
+
+- `{{authors}}` splits on the characters in `splitAuthorsBy`. Use `joinAuthorsBy` to control the separator in output paths.
+- `{{volumeNumber}}` supports variants such as `01b` and ranges such as `01-04e`. A double issue like `2020-21-22` keeps the full range with a year-and-volume pattern.
+- Other input fields include `seriesName`, `totalVolumes`, `subChapter`, `issueNumber`, `publishYear`, `publishMonth`, `publishDay` and `publisher`.
+- Output templates can also reference `seriesRoot`, `fileName`, `volumeVariant` and `volumeRange`. Keep a fallback template using `fileName`.
 
 ## Clean up
-- `filesToDeleteWithExtensions` will remove any files in the archive that have a matching file extension. (Common use case `someAwfulSite.url`)
-- `junkToFilter` will remove these patterns from your file names and folder names
-## Metadata
-You can set default metadata according to the accepted comicInfo.xml fields for komga in the `defaults`:
-  ```
-  defaults:
-    contentMetaData:
-      languageISO: ja
-      manga: YesAndRightToLeft
-  ```
-Setting your language to ja will assume you want Japanese text in file names, instead of an English translation.
 
+`filesToDeleteWithExtensions` and `filesToDelete` select unwanted files. `filesToAllow` protects explicit exceptions. `junkToFilter` removes literal substrings in order, ignoring case. Underscores and double spaces have special handling. A leading underscore sorts a cover first.
+
+## Metadata
+
+```yaml
+defaults:
+  contentMetaData:
+    languageISO: ja
+    manga: YesAndRightToLeft
+```
+
+Setting the language to `ja` favors Japanese names over translations.
 
 ## Maintenance Folder
-- `maintenanceFolder`
 
-This is used when something goes wrong. All failed files are moved here.
-
+Set `maintenanceFolder` outside the queue. Failed conversions stay in the timestamped staging directory. Destination collisions go to `potentialDupes`. Inspect the retained inputs before returning them to a queue. The lock retries four times at one-minute intervals.
 
 # Potential Future Features
-1. ~~File names w/ spaces breaks spawn~~
-1. ~~Saga orchestration~~
-1. ~~Save detailed file history~~
-1. ~~Nested Archives~~
-1. ~~Nested Rar test failing~~
-1. ~~Configuration from file~~
-1. ~~String paths https://stackoverflow.com/questions/29182244/convert-a-string-to-a-template-string~~
-1. ~~Better content cleanup~~
-1. ~~Suggest naming~~
-1. ~~Number padding~~
-1. ~~Ignore case of junk to filter~~
-1. ~~Prefer series name from series if native~~
-1. ~~Deeply nested folders with globbing~~
 
-1. ~~Write ComicInfo.xml~~
-1. ~~Remove junk from Image folders, names, content~~
-1. ~~Clean CBZs~~
-1. ~~Handle Volume ranges~~
+- Detect missing volumes and issues
+- Preview and undo naming changes interactively
+- Record changes to file hashes
 
-1. ~~If TotalVolumes matches folder count, extract to individual~~
-1. ~~Nested image folders that are multivolume~~
-1. ~~fix halfwidth fullwidth chars for file folder pattern~~
-1. ~~Get metadata from archive contents~~
-1. ~~Convert Image folders to CBZ~~
-1. ~~Fix deletion after extracting folders - doesn't delete the clean dir~~
-1. ~~Vendor Series metadata~~
-1. ~~Automate maintenance~~
-1. ~~Unified Series calls data vendors once per series~~
+## Development
 
-1. ~~Cleanup regression~~
-1. ~~invalid images still being zipped~~
-1. ~~Stopped on moving series~~
-1. ~~Stat error not killing it on 7z -t~~
-1. ~~Start importing clean series~~
-1. ~~null in summary/description~~
-1. ~~Offline options~~
-
-1. ~~volume range with archives takes second as a batch, but then deletes the first, and leaves the rest as dupes~~
-1. ~~Archive with multiple folder volumes failed: Brave Story, not cleaned up but made. Ran on individual volumes, and each was a separate series~~
-1. ~~didn't clean up soil 9 & 10~~
-1. ~~Shuto Heru v13-14~~
-1. ~~keep the range if it wasn't split~~
-1. ~~Handle hakuneko folders~~
-
-1. ~~Add magazines~~
-1. ~~Download book covers~~
-1. ~~Trim white space~~
-1. ~~Split Double Images~~
-1. ~~Waifu2x~~
-
-8. ~~ to komga to update after modifying content~~
-1. ~~Move folders to prep before doing anything~~
-5. ~~config to rename automatically~~
-1. ~~Send API request to Komga~~
-6. convert to typescript
-3. ~~Set cover to second (n) page based on komga tag~~
-4. ~~blur nsfw tag~~
-1. ~~Add tags: use komf~~
-2. Maintain metadata outside of the archive
-7. dockerify
-
-1. Get names from google organic search
-1. Undo naming / folder move
-1. Master Config Test. > x results
-1. Manual Series metadata
-1. Scraper Series metadata
-1. Get a new cover image based on existing dimension / reverse image lookup
-1. Detect missing volumes/issues
-1. Interactive naming
-1. ~~Webp~~
-1. ~~Avif deconversion~~
-1. Record File hash drift events
+Run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings`. Archive tests generate their own pages and archive headers.

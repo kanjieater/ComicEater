@@ -1,0 +1,230 @@
+---
+seriesFolders:
+- seriesRoot: /collection/シリーズ/
+  queueFolders:
+  - /queue/series/
+  maintenanceFolder: /queue/series maintenance/
+  folderPatterns:
+  - 'regex:^\[(?<junk>[^\]\[]+?)\]\[(?<authors>[^\]]+?)\](?<seriesName>.+?)[\s\(]+?(?<volumeNumber>\d[^\/]+?)\[(?<notes>[^\]\[]+?)\]\/(?:.*)'
+  - "{{authors}}「{{seriesName}} 全{{totalVolumes}}巻」/**/*"
+  - "[第{{volumeNumber}}話]/**/*"
+  - "【第{{volumeNumber}}話】/**/*"
+  - "[{{volumeNumber}}話]/**/*"
+  - "[{{authors}}]{{seriesName}}全{{totalVolumes}}/**/*"
+  - "[{{authors}}]{{seriesName}}全{{totalVolumes}}巻/**/*"
+  - "[{{authors}}]{{seriesName}}第{{volumeNumber}}巻/**/*"
+  - "[{{authors}}]{{seriesName}}/**/*"
+  - "【{{authors}}】{{seriesName}}全{{totalVolumes}}/**/*"
+  - "【{{authors}}】{{seriesName}}第{{volumeNumber}}巻/**/*"
+  - "{{seriesName}}- 第{{volumeNumber}}巻/**/*"
+  - "{{seriesName}}第{{volumeNumber}}巻/**/*"
+  - "【{{authors}}】{{seriesName}}{{volumeNumber}}{{notes}}/**/*"
+  - "【{{authors}}】{{seriesName}}/**/*"
+  - "{{seriesName}} 全{{totalVolumes}}/**/*"
+  - "{{authors}}「{{seriesName}}」/**/*"
+  - "{{authors}}｢{{seriesName}}/**/*"
+  - "{{seriesName}} vol{{volumeNumber}}/**/*"
+  - "{{seriesName}} v{{volumeNumber}}/**/*"
+  - "{{seriesName}} c{{volumeNumber}}/**/*"
+  - "{{seriesName}}/**/*"
+  filePatterns:
+  - 'regex:^\[(?<junk>[^\]\[]+?)\]\[(?<authors>[^\]]+?)\](?<seriesName>.+?)[\s\(]+?(?<volumeNumber>\d[^\/]+?)\[(?<notes>[^\]\[]+?)\]'
+  - 'regex:^\[(?<junk>[^\]\[]+?)\]\[(?<authors>[^\]]+?)\](?<seriesName>.+?)\[(?<notes>[^\]\[]+?)\]'
+  - "[{{junk}}][一般コミック][{{authors}}]{{seriesName}}({{volumeNumber}}){{notes}}"
+  - "[{{junk}}][一般コミック][{{authors}}]{{seriesName}}{{volumeNumber}}{{notes}}"
+  - "[{{authors}}]{{seriesName}} ({{publisher}} {{publishYear}}年)"
+  - "{{authors}}「{{seriesName}}第{{volumeNumber}}"
+  - "SCENE{{volumeNumber}}-{{subChapter}}"
+  - "第{{volumeNumber}}-{{subChapter}}話　{{notes}}"
+  - "[第{{volumeNumber}}-{{subChapter}}話]"
+  - "[第{{volumeNumber}}話{{subChapter}}]"
+  - "[第{{volumeNumber}}話]"
+  - "[{{volumeNumber}}話]"
+  - "戞{{volumeNumber}}姫"
+  - "[{{authors}}]{{seriesName}} v{{volumeNumber}}"
+  - "[{{authors}}]{{seriesName}} c{{volumeNumber}}"
+  - "[{{authors}}]{{seriesName}} {{volumeNumber}}.{{subChapter}}話"
+  - "[{{authors}}]{{seriesName}} {{volumeNumber}}話"
+  - "[{{authors}}]{{seriesName}}- 第{{volumeNumber}}.{{subChapter}}"
+  - "[{{authors}}]{{seriesName}}- 第{{volumeNumber}}"
+  - "[{{authors}}]{{seriesName}}第{{volumeNumber}}"
+  - "[{{authors}}]{{seriesName}} {{volumeNumber}}"
+  - "[{{authors}}]{{seriesName}}"
+  - "【第{{volumeNumber}}話】{{notes}}"
+  - "【{{authors}}】{{seriesName}} v{{volumeNumber}}"
+  - "【{{authors}}】{{seriesName}} c{{volumeNumber}}"
+  - "【{{authors}}】{{seriesName}} {{volumeNumber}}話"
+  - "【{{authors}}】{{seriesName}}- 第{{volumeNumber}}"
+  - "【{{authors}}】{{seriesName}}第{{volumeNumber}}"
+  - "【{{authors}}】{{seriesName}} {{volumeNumber}}"
+  - "【{{authors}}】{{seriesName}}{{volumeNumber}}{{notes}}"
+  - "【{{authors}}】{{seriesName}}"
+  - "{{seriesName}} - Raw Chapter{{volumeNumber}}"
+  - "{{seriesName}} 全{{totalVolumes}}"
+  - "{{seriesName}}- 第{{volumeNumber}}.{{subChapter}}"
+  - "{{seriesName}}- 第{{volumeNumber}}"
+  - "{{seriesName}}第{{volumeNumber}}-{{subChapter}}"
+  - "第{{volumeNumber}}話{{notes}}"
+  - "{{seriesName}}第{{volumeNumber}}"
+  - "{{seriesName}} vol{{volumeNumber}}"
+  - "{{seriesName}} v{{volumeNumber}}"
+  - "{{seriesName}} c{{volumeNumber}}"
+  - "{{seriesName}} {{volumeNumber}}話"
+  - "{{authors}}「{{seriesName}}」"
+  - "{{seriesName}}({{volumeNumber}})"
+  - "{{seriesName}} {{volumeNumber}}"
+  - "{{volumeNumber}}"
+  - "{{seriesName}}"
+  titleNamingConventions:
+  - "{{seriesName}} - 第{{volumeRange}}巻"
+  - "{{seriesName}} - 第{{volumeNumber}}{{volumeVariant}}巻"
+  - "{{seriesName}} - 第{{volumeNumber}}.{{subChapter}}巻"
+  - "{{seriesName}} - 第{{volumeNumber}}巻"
+  outputNamingConventions:
+  - "{{seriesRoot}}{{seriesName}}/{{seriesName}} - 第{{volumeNumber}}.{{subChapter}}話"
+  - "{{seriesRoot}}{{seriesName}}/{{seriesName}} - 第{{volumeRange}}巻"
+  - "{{seriesRoot}}{{seriesName}}/{{seriesName}} - 第{{volumeNumber}}{{volumeVariant}}巻"
+  - "{{seriesRoot}}{{seriesName}}/{{seriesName}} - 第{{volumeNumber}}巻"
+  splitAuthorsBy:
+  - 'ｘ'
+  - 'x'
+  shouldDownloadCover: true
+  seriesMapping:
+    "見本の本": ["Sample Book"]
+
+- seriesRoot: /collection/雑誌/
+  queueFolders:
+  - /queue/magazines/
+  maintenanceFolder: /queue/magazines maintenance/
+  folderPatterns:
+  - "{{seriesName}} - {{publishYear}}/*"
+  - "{{seriesName}}/*"
+  filePatterns:
+  - 'regex:^(?<seriesName>.+?)(?<publishYear>\d\d\d\d+?)年(?<volumeNumber>\d+?)月号(?:.*)'
+  - "{{seriesName}} {{publishYear}}年{{volumeNumber}}月号{{notes}}"
+  - "{{seriesName}} {{publishYear}}年{{volumeNumber}}号{{notes}}"
+  - "{{seriesName}} {{publishYear}}年{{volumeNumber}}"
+  - "{{seriesName}} {{publishYear}} No{{volumeNumber}}"
+  - "{{seriesName}} {{publishYear}}-{{volumeNumber}}"
+  - "{{seriesName}} - {{volumeNumber}}号"
+  - "{{seriesName}} - {{publishYear}}"
+  - "{{publishYear}}-{{volumeNumber}}"
+  - "{{seriesName}} {{volumeNumber}}"
+  - "{{volumeNumber}}"
+  - "{{seriesName}}"
+  outputNamingConventions:
+  - "{{seriesRoot}}{{seriesName}} - {{publishYear}}/{{seriesName}} - {{publishYear}}年{{volumeRange}}号"
+  - "{{seriesRoot}}{{seriesName}} - {{publishYear}}/{{seriesName}} - {{publishYear}}年{{volumeNumber}}号"
+  - "{{seriesRoot}}{{seriesName}}/{{seriesName}} - {{volumeRange}}号"
+  - "{{seriesRoot}}{{seriesName}}/{{seriesName}} - {{volumeNumber}}号"
+  - "{{seriesRoot}}{{seriesName}}/{{fileName}}"
+  titleNamingConventions:
+  - "{{seriesName}} - {{publishYear}}年{{volumeRange}}号"
+  - "{{seriesName}} - {{publishYear}}年{{volumeNumber}}号"
+  - "{{seriesName}} - {{volumeRange}}号"
+  - "{{seriesName}} - {{volumeNumber}}号"
+  - "{{fileName}}"
+  shouldDownloadCover: false
+  offline: true
+  seriesMapping:
+    "demo! サンプル誌": ["demo!サンプル誌", "demo! サンプル誌", "demo monthly"]
+    "サンプル誌": ["サンプル誌", "monthly"]
+
+defaults:
+  seriesFolders:
+    titleNamingConventions:
+    - "{{seriesName}}"
+    - "{{fileName}}"
+    outputNamingConventions:
+    - "{{seriesRoot}}{{seriesName}}/{{fileName}}"
+    - "{{seriesRoot}}{{fileName}}/{{fileName}}"
+
+  contentMetaData:
+    languageISO: ja
+    manga: YesAndRightToLeft
+
+  filesToAllow:
+  - ComicEater.json
+  - ComicInfo.xml
+
+  filesToDelete:
+
+  filesToDeleteWithExtensions:
+  - "url"
+  - "rtf"
+  - "net"
+  - "txt"
+  - "json"
+  - "xml"
+  - "ini"
+
+  junkToFilter:
+  - "site01.invalid"
+  - "site02.invalid-"
+  - "demo03.invalid-"
+  - "demo03.invalid"
+  - "site04.invalid-"
+  - "site04.invalid"
+  - "demo-05.invalid-"
+  - "demo-05.invalid"
+  - "site04.invalid-net-"
+  - "site04.invalid-net"
+  - "site06.invalid"
+  - "site07.invalid"
+  - "site08.invalid-"
+  - "site08.invalid"
+  - "site09.invalid-"
+  - "site09.invalid"
+  - "demo-10.invalid"
+  - "雑誌寄せ集め"
+  - "[SampleTag]"
+  - "(一般コミック)"
+  - "(一般コミック／雑誌)"
+  - "(一般コミック・雑誌)"
+  - "(一般小説)"
+  - "(完）"
+  - "(電)"
+  - "【一般コミック】"
+  - "[一般コミック]"
+  - "【コミック】"
+  - "[見本]"
+  - "[Novel]"
+  - "[Raw]"
+  - "[lq]"
+  - "[end]"
+  - "[DPG]"
+  - " jp"
+  - "カラー版"
+  - "(raw)"
+  - "(文庫版)"
+  - "(文庫)"
+  - "文庫版"
+  - "_"
+  - "  "
+  - "デジタル Ver."
+  - "デジタルVer."
+  - "完全版"
+  - "豪華版"
+  - "[AVIF]"
+  - "[DL版]"
+  - "demo-11.invalid"
+
+  volumeNumberZeroPadding: 2
+  splitAuthorsBy:
+  - '×'
+  - '／'
+  - '・'
+
+  joinAuthorsBy: '・'
+
+  convertToWebp: true
+
+  subChapterKeywords:
+    1:
+      - "前編"
+    2:
+      - "後編"
+
+  komga:
+    censorTag:
+      - "cover"
