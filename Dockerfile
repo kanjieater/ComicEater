@@ -1,28 +1,58 @@
-# syntax=docker/dockerfile:1
-FROM rust:1.90-bookworm AS build
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target cargo build --release --locked && cp target/release/comiceater /comiceater
+FROM sitespeedio/node:ubuntu-22-04-nodejs-20.11.1
 
-FROM debian:bookworm-slim
-RUN sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        p7zip-full \
-        unrar \
-        imagemagick \
-        webp \
-        libheif1 \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 1000 comiceater \
-    && useradd --system --uid 1000 --gid comiceater --home-dir /home/comiceater --create-home --shell /usr/sbin/nologin comiceater
+# Set environment variables
+ENV DEBIAN_FRONTEND=noninteractive
 
-COPY --from=build /comiceater /usr/local/bin/comiceater
+# Install necessary packages
+RUN apt-get update && \
+    apt-get install -y \
+    p7zip-full \
+    imagemagick \
+    unrar \
+    curl \
+    libx11-xcb1 \
+    libxcomposite1 \
+    libxcursor1 \
+    libxdamage1 \
+    libxi-dev \
+    libxtst-dev \
+    libnss3 \
+    libcups2 \
+    libxss1 \
+    libxrandr2 \
+    libasound2 \
+    libatk1.0-0 \
+    libatk-bridge2.0-0 \
+    libpangocairo-1.0-0 \
+    libgtk-3-0 \
+    libgbm1 \
+    build-essential \
+    pkg-config \
+    libwebp-dev \
+    && apt-get clean
 
-USER 1000:1000
-WORKDIR /home/comiceater
+WORKDIR /app
 
-ENTRYPOINT ["/usr/local/bin/comiceater"]
-CMD ["--help"]
+COPY package.json yarn.lock ./
+
+RUN corepack enable && yarn -v
+
+RUN yarn set version stable && \
+    yarn install
+
+ARG PUID=1000
+ARG PGID=1000
+RUN groupadd -g $PGID appgroup && \
+    useradd -u $PUID -g $PGID -m appuser
+
+# TODO Combine apt with above
+# RUN apt update && apt -y install locales && locale-gen en_US.UTF-8
+# ENV LANG en_US.UTF-8
+# ENV LANGUAGE en_US:en
+# ENV LC_ALL en_US.UTF-8
+
+COPY . .
+
+# Default command
+CMD ["yarn", "main"]
+
