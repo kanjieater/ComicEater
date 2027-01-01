@@ -340,6 +340,18 @@ pub fn validate_pattern(pattern: &str) -> Result<()> {
     Ok(())
 }
 
+// A catch-all volume template can receive the entire issue when only the
+// parent folder carries the magazine title. Don't take a year from notes.
+fn year_and_issue(value: &str) -> Option<(u32, &str)> {
+    static YEAR_ISSUE: OnceLock<Regex> = OnceLock::new();
+    let issue = YEAR_ISSUE.get_or_init(|| {
+        Regex::new(r"^([0-9]{4})年([0-9]{1,3}(?:月(?:[0-9]{1,2}日)?|[・-][0-9]{1,3}(?:合併)?)?号)$")
+            .unwrap()
+    });
+    let parts = issue.captures(value.trim())?;
+    Some((parts[1].parse().ok()?, parts.get(2)?.as_str()))
+}
+
 fn sanitize_groups(
     groups: &HashMap<String, String>,
     split_authors_by: &[String],
@@ -361,7 +373,15 @@ fn sanitize_groups(
                 }
             }
             "volumeNumber" => {
-                let (num, variant, range) = sanitize_volumes(value)?;
+                let volume = if groups.contains_key("publishYear") {
+                    value.as_str()
+                } else if let Some((year, issue)) = year_and_issue(value) {
+                    meta.publish_year = Some(year);
+                    issue
+                } else {
+                    value.as_str()
+                };
+                let (num, variant, range) = sanitize_volumes(volume)?;
                 meta.volume_number = Some(num);
                 meta.volume_variant = variant;
                 meta.volume_range = range;
@@ -456,7 +476,7 @@ pub fn get_file_metadata(
     // Some patterns capture chapter suffixes in notes or the volume itself.
     static CHAPTER: OnceLock<Regex> = OnceLock::new();
     let chapter = CHAPTER.get_or_init(|| {
-        Regex::new(r"第([0-9]+)(?:[.]([0-9]+)[話回]|[話回]-?([0-9]+)|[話回])").unwrap()
+        Regex::new(r"第([0-9]+)(?:[.]([0-9]+)[話回巻]|[話回]-?([0-9]+)|[話回])").unwrap()
     });
     if let Some(caps) = chapter.captures(archive_path.split('/').next().unwrap_or_default()) {
         if let Ok(n) = caps[1].parse::<u32>() {

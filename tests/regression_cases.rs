@@ -705,3 +705,36 @@ fn dated_issues_keep_the_day_without_collecting_release_notes() {
         assert_eq!(sanitize_volumes(token).unwrap(), (6, None, None), "{token}");
     }
 }
+
+#[test]
+fn magazine_folder_supplies_title_without_turning_the_year_into_an_issue() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[1];
+    for (stem, expected) in [
+        ("2020年10号", "10"),
+        ("2020年11号", "11"),
+        ("2020年12月号", "12"),
+        ("2020年21・22合併号", "21-22"),
+        ("2020年06月19日号", "06-19"),
+    ] {
+        let input = Path::new(&q.queue_path).join(format!("見本誌 - 2020/{stem}.cbz"));
+        let item = identify_archive(&input, q, &q.queue_path).unwrap();
+        assert_eq!(item.metadata.publish_year, Some(2020));
+        assert!(
+            item.output_file_path
+                .ends_with(format!("見本誌 - 2020年{expected}号.cbz")),
+            "{stem}"
+        );
+    }
+}
+
+#[test]
+fn decimal_volume_suffix_does_not_collapse_onto_the_whole_volume() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[0];
+    let input = Path::new(&q.queue_path).join("[甲] 見本 第03.5巻.cbz");
+    let item = identify_archive(&input, q, &q.queue_path).unwrap();
+    assert_eq!(item.metadata.volume_number, Some(3));
+    assert_eq!(item.metadata.sub_chapter, Some(5));
+    assert!(item.metadata.volume_range.is_none());
+}
