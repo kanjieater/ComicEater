@@ -136,14 +136,31 @@ impl AnilistClient {
         }
 
         let parsed: GraphQlResponse = resp.json().await?;
-        let Some(media) = parsed.data.and_then(|d| d.media) else {
-            return Ok(ContentMetaData::default());
+        let out = parsed.into_metadata(language_iso);
+        info!(
+            "AniList matched `{normalized}` -> `{}`",
+            out.series_name.as_deref().unwrap_or("<none>")
+        );
+        Ok(out)
+    }
+}
+
+fn nonempty(text: Option<&str>) -> Option<&str> {
+    text.filter(|s| !s.is_empty())
+}
+
+impl GraphQlResponse {
+    fn into_metadata(self, language_iso: &str) -> ContentMetaData {
+        let Some(media) = self.data.and_then(|d| d.media) else {
+            return ContentMetaData::default();
         };
 
         let mut out = ContentMetaData::default();
         if let Some(t) = media.title {
-            let latin = t.english.as_deref().or(t.romaji.as_deref());
-            if let Some(mut chosen) = prefer_native(t.native.as_deref(), latin, language_iso) {
+            let latin = nonempty(t.english.as_deref()).or(nonempty(t.romaji.as_deref()));
+            if let Some(mut chosen) =
+                prefer_native(nonempty(t.native.as_deref()), latin, language_iso)
+            {
                 if chosen.contains('/') {
                     chosen = chosen.replace('/', "・");
                 }
@@ -175,8 +192,8 @@ impl AnilistClient {
                     continue;
                 };
                 let Some(chosen_name) = prefer_native(
-                    name_obj.native.as_deref(),
-                    name_obj.full.as_deref(),
+                    nonempty(name_obj.native.as_deref()),
+                    nonempty(name_obj.full.as_deref()),
                     language_iso,
                 ) else {
                     continue;
@@ -202,10 +219,24 @@ impl AnilistClient {
             }
         }
 
-        info!(
-            "AniList matched `{normalized}` -> `{}`",
-            out.series_name.as_deref().unwrap_or("<none>")
-        );
-        Ok(out)
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_match_legacy_metadata_in_both_languages() {
+        // Synthetic responses passed through the legacy formatter with HTTP mocked.
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/anilist.json")).unwrap();
+        for case in cases {
+            let response: GraphQlResponse =
+                serde_json::from_value(json!({"data":{"Media":case["media"]}})).unwrap();
+            let result = response.into_metadata(case["language"].as_str().unwrap());
+            assert_eq!(serde_json::to_value(result).unwrap(), case["expected"]);
+        }
     }
 }
