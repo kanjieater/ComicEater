@@ -721,6 +721,9 @@ fn volume_dirs(root: &Path, cfg: &SeriesFolderConfig, loose: bool) -> Result<Vec
         )
     };
     let parent = parse(root);
+    if parent.issue_span().is_some() {
+        return Ok(vec![]);
+    }
     if parent.volume_range.is_none() && (!loose || parent.volume_number.is_some()) {
         return Ok(vec![]);
     }

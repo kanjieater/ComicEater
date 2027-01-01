@@ -879,3 +879,68 @@ fn malformed_legacy_headers_preserve_the_source() {
         assert!(!path.with_extension("cbz").exists());
     }
 }
+
+#[test]
+fn double_issue_is_one_archive_even_with_a_directory_for_each_slot() {
+    let cfg = ResolvedConfig::from_yaml_str(
+        include_str!("fixtures/ComicEater.sample.yml"),
+        "config.yml",
+        &CliOverrides::default(),
+    )
+    .unwrap();
+    let q = &cfg.queue_folders[1];
+    let tmp = tempdir().unwrap();
+    let page = image("png:-");
+    for name in ["見本誌 2020-21-22", "見本誌 2020年21・22合併号"] {
+        let source = tmp.path().join(format!("{name}.zip"));
+        fs::write(&source, zip(&[("21/1.png", &page), ("22/2.png", &page)])).unwrap();
+        let out = convert_to_cbz(&source, &q.series, true).unwrap();
+        assert_eq!(out, [source.with_extension("cbz")]);
+        assert_eq!(list_archive_contents(&out[0]).unwrap().len(), 2);
+        let item = identify_archive(&out[0], q, tmp.path().to_str().unwrap()).unwrap();
+        assert!(item
+            .output_file_path
+            .ends_with("見本誌 - 2020年21-22号.cbz"));
+        let xml = comiceater::comic_info::render_comic_info_xml(&item.metadata, None).unwrap();
+        assert!(xml.contains("<Number>21-22</Number>"));
+    }
+    let source = tmp.path().join("見本誌 2020-21-23.zip");
+    fs::write(
+        &source,
+        zip(&[
+            ("21/1.png", &page),
+            ("22/2.png", &page),
+            ("23/3.png", &page),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(convert_to_cbz(&source, &q.series, true).unwrap().len(), 3);
+}
+
+#[test]
+fn cover_flags_respect_offline_mode_for_explicit_and_automatic_downloads() {
+    let dir = tempdir().unwrap();
+    let queue = dir.path().join("input_queue");
+    fs::create_dir(&queue).unwrap();
+    fs::write(dir.path().join("config.yml"), YAML).unwrap();
+    fs::write(queue.join("Demo v01.cbz"), b"unchanged").unwrap();
+    for args in [
+        vec![
+            "--getCovers",
+            "--downloadCover",
+            "input_queue",
+            "--coverQuery",
+            "Example",
+            "--noCoverValidate",
+        ],
+        vec!["--convertToSeries", "--downloadCover"],
+    ] {
+        let r = cli(dir.path(), &args);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+    assert_eq!(
+        fs::read(dir.path().join("books/Demo/01.cbz")).unwrap(),
+        b"unchanged"
+    );
+    assert!(comiceater::image_ops::list_images(dir.path()).is_empty());
+}

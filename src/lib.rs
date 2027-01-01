@@ -3,6 +3,7 @@ pub mod archive;
 pub mod cli;
 pub mod comic_info;
 pub mod config;
+pub mod covers;
 pub mod format;
 pub mod image_ops;
 pub mod komga;

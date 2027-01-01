@@ -11,6 +11,7 @@ ComicEater organizes comic and magazine archives for Komga. The Rust CLI runs on
 - Option to remove white space on margins
 - Option to split double pages into individual pages
 - Download metadata (from sources like AniList)
+- Download missing book covers from BOOK☆WALKER Japan
 - Create PNG sidecars from pages in Komga-tagged archives
 - Converts all of your archives to the standard CBZ, comic book zip format
 - Rename and group files according to downloaded metadata
@@ -160,6 +161,7 @@ Replace `--suggestNaming` with `--maintainCollection` to process the copies. The
 | `--setMetaData [PATH]` | Update embedded ComicEater.json and ComicInfo.xml in ZIP or CBZ files. Defaults to configured queues. A supplied path uses the first series configuration. |
 | `--showArchives PATH` | Print the archive paths as JSON and write showArchives.json in the current directory. |
 | `--validateConfig -vv` | Check YAML, template patterns, and named regular expressions. |
+| `--getCovers --downloadCover PATH` | Search for missing covers for one archive or a directory, using the first series configuration. |
 | `--komga` | Request library scans using the configured Komga endpoint. |
 
 Verbosity increases from errors to warnings, information, and debug output with `-v`, `-vv`, and `-vvv`. Camel-case flags also accept kebab-case aliases. Pass Komga settings through `CE_BASE_URL`, `CE_USERNAME`, and `CE_PASSWORD` or a local environment file. Avoid storing credentials in configuration examples. The standalone Komga command needs network access. Explicit `--offline` skips automatic Komga calls during maintenance.
@@ -197,7 +199,19 @@ Preview the current input names without moving files. A preview cannot predict h
 
 The Rust build supports local Komga cover sidecars. Configure `defaults.komga.censorTag` with a tag such as `cover`. An unnumbered tag blurs the first supported page. A tag such as `cover-2` selects the second page. Komga paths must be accessible to the process.
 
-The legacy Google Images workflow used `--getCovers --downloadCover ./books`, an optional `--coverQuery "site:bookmeter.com Example"`, and `--noCoverValidate`. External search is unavailable in this build. Explicit search requests fail and automatic downloads are skipped with a warning when online.
+For automatic downloads, set `shouldDownloadCover: true` on the series folder. After a successful move, `--maintainCollection` and `--convertToSeries` search [BOOK☆WALKER Japan](https://bookwalker.jp/) for the individual book. Pass `--downloadCover` to enable this for a single run. Existing images with the same basename are left alone. A failed automatic download logs a warning and leaves the book in place.
+
+To fetch missing covers for existing files, run the following command.
+
+```sh
+comiceater --configFile ./ComicEater.yml --getCovers --downloadCover ./books -vv
+```
+
+The search sends title, author and volume information to BOOK☆WALKER. Use `--offline` to prevent cover requests. The old Google Images search is no longer available. The new provider needs no browser or API key, and its selection and resolution depend on the catalog.
+
+- `--coverQuery "Example"` replaces the default series and author search terms. The volume or unnumbered title still participates. The catalog ignores legacy Google `site:` filters.
+- `--noCoverValidate` accepts the first book result without matching the series and number. Image validation and existing-file protection still apply.
+- The same settings can be specified in YAML as `coverQuery` and `noCoverValidate`.
 
 # Enhancement Options
 
@@ -253,7 +267,7 @@ The last case would be a fallback to keeping whatever the files original name wa
 ### Recognized Metadata variables
 
 - `{{authors}}` splits on the characters in `splitAuthorsBy`. Use `joinAuthorsBy` to control the separator in output paths.
-- `{{volumeNumber}}` supports variants such as `01b` and ranges such as `01-04e`. A double issue like `2020-21-22` keeps the full range with a year-and-volume pattern.
+- `{{volumeNumber}}` supports variants such as `01b` and ranges such as `01-04e`. A year followed by two consecutive issue numbers, such as `2020-21-22`, denotes one publication. Use `{{volumeRange}}` in the naming template to keep both slots. The converter keeps the pages together, and ComicInfo.xml records `21-22` as the number.
 - Other input fields include `seriesName`, `totalVolumes`, `subChapter`, `issueNumber`, `publishYear`, `publishMonth`, `publishDay` and `publisher`.
 - Output templates can also reference `seriesRoot`, `fileName`, `volumeVariant` and `volumeRange`. Keep a fallback template using `fileName`.
 

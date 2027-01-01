@@ -3,6 +3,7 @@ use crate::archive::{
     ARCHIVE_EXTENSIONS,
 };
 use crate::config::{CliOverrides, ResolvedConfig};
+use crate::covers::CoverClient;
 use crate::komga::KomgaClient;
 use crate::series::{enrich_with_anilist, identify_archive, move_identified_archives};
 use crate::utils::get_clean_path;
@@ -236,11 +237,48 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 
     if cli.get_covers
-        || cli.download_cover.is_some()
-        || cli.cover_query.is_some()
-        || cli.no_cover_validate
+        || (cli.download_cover.is_some()
+            && !cli.maintain_collection
+            && !cli.convert_to_series
+            && !cli.convert_to_cbz)
     {
-        anyhow::bail!("External cover search is unavailable in this build");
+        let target = config
+            .cover_path
+            .as_deref()
+            .or(cli.target_path.as_deref())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Specify a file or directory with --downloadCover PATH")
+            })?;
+        let target = PathBuf::from(get_clean_path(target));
+        anyhow::ensure!(target.exists(), "Cover target does not exist");
+        let cfg = &config.series_folders[0];
+        if cfg.offline {
+            info!("Skipping cover search in offline mode");
+            return Ok(());
+        }
+        let root = if target.is_file() {
+            target.parent().unwrap_or(Path::new("."))
+        } else {
+            &target
+        };
+        let mut client = CoverClient::new()?;
+        let mut failures = 0;
+        for path in find_archives(&target, ARCHIVE_EXTENSIONS) {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let cleaned =
+                crate::format::remove_junk(&relative.to_string_lossy(), &cfg.junk_to_filter);
+            let meta = crate::series_finder::get_local_metadata(&cleaned, "./", cfg)?;
+            match client.download(&path, &cleaned, &meta, cfg).await {
+                Ok(true) => info!("Downloaded cover for {}", path.display()),
+                Ok(false) => (),
+                Err(e) => {
+                    error!("Cover download failed for {}: {e:#}", path.display());
+                    failures += 1;
+                }
+            }
+        }
+        anyhow::ensure!(failures == 0, "{failures} cover download(s) failed");
+        return Ok(());
     }
 
     if cli.convert_to_cbz {
@@ -289,6 +327,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         };
         let mut failures = 0;
 
+        let mut cover_client = None;
         let mut touched_series_roots = Vec::new();
         for qcfg in &config.queue_folders {
             let qpath = Path::new(&qcfg.queue_path);
@@ -297,9 +336,6 @@ pub async fn run(cli: Cli) -> Result<()> {
                 continue;
             }
             let mpath = PathBuf::from(&qcfg.maintenance_folder);
-            if qcfg.series.should_download_cover && !qcfg.series.offline {
-                warn!("External cover search is unavailable. Continuing without downloaded covers");
-            }
             let archives = match stage_queue(
                 qpath,
                 &mpath,
@@ -348,10 +384,38 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             enrich_with_anilist(&mut identified, &naming).await?;
             let results = move_identified_archives(&identified, &mpath);
-            for res in results {
-                if let Err(e) = res {
-                    error!("Move to series folder failed: {e}");
-                    failures += 1;
+            for (item, result) in identified.iter().zip(results) {
+                let destination = match result {
+                    Ok(path) => path,
+                    Err(e) => {
+                        error!("Move to series folder failed: {e}");
+                        failures += 1;
+                        continue;
+                    }
+                };
+                if qcfg.series.should_download_cover
+                    && !qcfg.series.offline
+                    && destination == item.output_file_path
+                {
+                    let client = match &mut cover_client {
+                        Some(c) => c,
+                        None => cover_client.insert(CoverClient::new()?),
+                    };
+                    match client
+                        .download(
+                            &destination,
+                            &item.cleaned_archive_path,
+                            &item.metadata,
+                            &qcfg.series,
+                        )
+                        .await
+                    {
+                        Ok(true) => info!("Downloaded cover for {}", destination.display()),
+                        Ok(false) => (),
+                        Err(e) => {
+                            warn!("Cover download failed for {}: {e:#}", destination.display())
+                        }
+                    }
                 }
             }
             touched_series_roots.push(qcfg.series.series_root.clone());

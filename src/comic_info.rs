@@ -27,6 +27,12 @@ pub fn render_comic_info_xml(meta: &ContentMetaData, title: Option<&str>) -> Res
     if let Some(sub) = meta.sub_chapter {
         let base = meta.volume_number.unwrap_or(0);
         write_tag(&mut writer, "Number", &format!("{base}.{sub}"))?;
+    } else if let Some(span) = meta.issue_span() {
+        write_tag(
+            &mut writer,
+            "Number",
+            &crate::format::format_volume_range(span, None),
+        )?;
     } else if let Some(v) = meta.volume_number {
         write_tag(&mut writer, "Number", &v.to_string())?;
     } else if let Some(i) = meta.issue_number {

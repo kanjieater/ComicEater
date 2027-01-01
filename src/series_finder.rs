@@ -67,6 +67,14 @@ pub struct ContentMetaData {
 }
 
 impl ContentMetaData {
+    /// Two adjacent issue slots following a publication year form one double issue.
+    pub fn issue_span(&self) -> Option<&[VolumeEntry]> {
+        self.publish_year?;
+        self.volume_range
+            .as_deref()
+            .filter(|entries| matches!(entries, [a, b] if a.volume_number.checked_add(1) == Some(b.volume_number)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.series_name.is_none()
             && self.volume_number.is_none()
