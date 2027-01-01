@@ -7,7 +7,7 @@ ComicEater organizes comic and magazine archives for Komga. The Rust CLI runs on
 - Supports Rar, Rar5, Zip, 7z, CBZ, CBR, CB7
 - Verify archives aren't corrupt using 7Zip
 - Verify images aren't corrupt using ImageMagick
-- Option to upscale comic books to twice their original dimensions with ImageMagick
+- Option to double page dimensions with waifu2x or ImageMagick
 - Option to remove white space on margins
 - Option to split double pages into individual pages
 - Download metadata (from sources like AniList)
@@ -40,7 +40,7 @@ ComicEater organizes comic and magazine archives for Komga. The Rust CLI runs on
 # Examples
 ## Upscale before and after
 
-These screenshots show the original Windows workflow. The Rust upscaler uses Lanczos interpolation and produces different results.
+These screenshots show the original Windows workflow. The optional waifu2x build uses the same noise and scale settings. The standard image uses Lanczos interpolation.
 
 <img src="https://i.imgur.com/xKXGaoD.jpg" width="200"> <img src="https://i.imgur.com/cIAFrjJ.png" width="400">
 
@@ -217,7 +217,15 @@ The search sends title, author and volume information to BOOK☆WALKER. Use `--o
 
 ## Upscale
 
-`--upscale` doubles each dimension using ImageMagick's Lanczos filter. The original waifu2x example above used a Windows GPU executable.
+The standard image uses ImageMagick’s Lanczos filter for `--upscale`. For neural upscaling on Linux x86-64, build the optional image with [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan) and its models.
+
+```sh
+docker build --target waifu2x -t comiceater:waifu2x .
+docker run --rm --network none -v "$PWD/sample:/data" comiceater:waifu2x \
+  --configFile /data/ComicEater.yml --offline --upscale --convertToCBZ /data/queue
+```
+
+A native installation can set `CE_WAIFU2X` to the executable path. The neural workflow uses noise level 2 and scale 2, then validates each PNG before replacing the staged pages. It requires a working Vulkan driver. The optional image includes Mesa for software rendering, which can be slow. Keep enough free space for the PNG files.
 
 ## Trim White Space
 

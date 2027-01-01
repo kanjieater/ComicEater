@@ -944,3 +944,60 @@ fn cover_flags_respect_offline_mode_for_explicit_and_automatic_downloads() {
     );
     assert!(comiceater::image_ops::list_images(dir.path()).is_empty());
 }
+
+#[test]
+fn neural_upscale_uses_separate_staging_and_requires_all_pages() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let tool = dir.path().join("mock upscaler");
+    let source = dir.path().join("Book.zip");
+    let input = zip(&[("01.jpg", &image("jpg:-")), ("02.png", &image("png:-"))]);
+    fs::write(&source, &input).unwrap();
+    fs::write(dir.path().join("config.yml"), YAML).unwrap();
+    let run = |body: &str| {
+        fs::write(&tool, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_comiceater"))
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("CE_WAIFU2X", &tool)
+            .args([
+                "--configFile",
+                "config.yml",
+                "--offline",
+                "--upscale",
+                "--convertToCBZ",
+                "Book.zip",
+            ])
+            .output()
+            .unwrap()
+    };
+    for script in ["exit 1", r#"convert "$2/0.jpg" "$4/0.png""#] {
+        assert!(!run(script).status.success());
+        assert_eq!(fs::read(&source).unwrap(), input);
+        assert!(!source.with_extension("cbz").exists());
+    }
+    let result = run(r#"
+        test "$1 $3 $5 $6 $7 $8" = "-i -o -n 2 -s 2"
+        test "$2" != "$4"
+        for file in "$2"/*; do
+          name=$(basename "$file")
+          convert "$file" -resize 200% "$4/${name%.*}.png"
+        done
+    "#);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out = source.with_extension("cbz");
+    assert_eq!(
+        list_archive_contents(&out).unwrap(),
+        ["Book/01.png", "Book/02.png"]
+    );
+    for name in ["Book/01.png", "Book/02.png"] {
+        let png = contents(&out, name);
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 42);
+    }
+}

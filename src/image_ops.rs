@@ -193,10 +193,80 @@ pub fn censor_cover_image(image_path: &Path, output_png: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The upstream directory mode writes PNG files by stem. Use separate input and
+/// output directories so even existing PNGs survive a partial or failed run.
+fn upscale_neural(dir: &Path, program: &std::ffi::OsStr) -> Result<()> {
+    let src = create_safe_im_dir()?;
+    let dst = create_safe_im_dir()?;
+    let mut plan = Vec::new();
+    let mut targets = HashSet::new();
+    for (index, page) in list_images(dir).into_iter().enumerate() {
+        let target = page.with_extension("png");
+        anyhow::ensure!(
+            targets.insert(target.clone()) && (target == page || !target.try_exists()?),
+            "Upscaled page already exists: {}",
+            target.display()
+        );
+        let name = index.to_string();
+        let ext = safe_image_ext(&page).to_ascii_lowercase();
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+            stage_im_input(&page, src.path(), &name)?;
+        } else {
+            let tmp = create_safe_im_dir()?;
+            let input = stage_im_input(&page, tmp.path(), "input")?;
+            let status = Command::new("convert")
+                .arg(input)
+                .arg("-auto-orient")
+                .arg(src.path().join(format!("{name}.png")))
+                .status()?;
+            anyhow::ensure!(status.success(), "Cannot prepare page for waifu2x");
+        }
+        plan.push((page, target, dst.path().join(format!("{name}.png"))));
+    }
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let result = Command::new(program)
+        .arg("-i")
+        .arg(src.path())
+        .arg("-o")
+        .arg(dst.path())
+        .args(["-n", "2", "-s", "2"])
+        .output()
+        .context("Cannot start waifu2x")?;
+    anyhow::ensure!(
+        result.status.success(),
+        "waifu2x failed ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for (_, _, output) in &plan {
+        validate_image(output).context("Missing or invalid waifu2x output")?;
+    }
+    for (original, target, output) in plan {
+        move_file(&output, &target, original == target)?;
+        if target != original {
+            fs::remove_file(original)?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply optional transforms in the same order as the original pipeline.
 /// Leave unmodified pages byte-for-byte intact, including their EXIF orientation.
 pub fn enhance_images(dir: &Path, cfg: &crate::config::SeriesFolderConfig) -> Result<()> {
-    if !cfg.trim_white_space && !cfg.upscale && !cfg.split_pages {
+    if cfg.upscale {
+        if let Some(program) = std::env::var_os("CE_WAIFU2X") {
+            transform_images(dir, cfg.trim_white_space, false, false)?;
+            upscale_neural(dir, &program)?;
+            return transform_images(dir, false, false, cfg.split_pages);
+        }
+    }
+    transform_images(dir, cfg.trim_white_space, cfg.upscale, cfg.split_pages)
+}
+
+fn transform_images(dir: &Path, trim: bool, upscale: bool, split: bool) -> Result<()> {
+    if !trim && !upscale && !split {
         return Ok(());
     }
     let mut pages = Vec::new();
@@ -207,13 +277,13 @@ pub fn enhance_images(dir: &Path, cfg: &crate::config::SeriesFolderConfig) -> Re
         let safe_out = tmp.path().join(format!("output.{ext}"));
         let mut measure_target = safe_in.clone();
 
-        if cfg.upscale || cfg.trim_white_space {
+        if upscale || trim {
             let mut command = Command::new("convert");
             command.arg(&safe_in).arg("-auto-orient");
-            if cfg.trim_white_space {
+            if trim {
                 command.args(["-fuzz", "30%", "-trim", "+repage"]);
             }
-            if cfg.upscale {
+            if upscale {
                 command.args(["-filter", "Lanczos", "-resize", "200%"]);
             }
             let output = command.arg(&safe_out).output()?;
@@ -226,7 +296,7 @@ pub fn enhance_images(dir: &Path, cfg: &crate::config::SeriesFolderConfig) -> Re
             validate_image(&safe_out)?;
             measure_target = safe_out.clone();
         }
-        if cfg.split_pages {
+        if split {
             let output = Command::new("convert")
                 .arg(&measure_target)
                 .args(["-auto-orient", "-format", "%w %h", "info:"])
@@ -236,7 +306,7 @@ pub fn enhance_images(dir: &Path, cfg: &crate::config::SeriesFolderConfig) -> Re
             let (w, h) = size.split_once(' ').context("Missing page dimensions")?;
             pages.push((path.clone(), w.parse::<u32>()?, h.parse::<u32>()?));
         }
-        if cfg.upscale || cfg.trim_white_space {
+        if upscale || trim {
             move_file(&safe_out, &path, true)?;
         }
     }
