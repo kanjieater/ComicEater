@@ -1,9 +1,3 @@
 {
-
-
-  "javascript.updateImportsOnFileMove.enabled": "always",
-  "javascript.preferences.importModuleSpecifier": "non-relative",
-  "debug.node.autoAttach": "on",
-  "jest.jestCommandLine": "/home/ke/.yarn/bin/jest"
-
+  "rust-analyzer.check.command": "clippy"
 }

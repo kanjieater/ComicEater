@@ -1,0 +1,16 @@
+[
+  ["({{authors}}){{seriesName}}全{{totalVolumes}}/**/*","(甲)見本全12巻/",{"writer":["甲"],"authors":["甲"],"seriesName":"見本","totalVolumes":12}],
+  ["[{{authors}}]{{seriesName}}全{{totalVolumes}}/{{publishYear}}/**/*","[甲]見本全12巻/2003/",{"writer":["甲"],"authors":["甲"],"seriesName":"見本","totalVolumes":12,"publishYear":2003}],
+  ["[{{authors}}]{{seriesName}} {{totalVolumes}}/{{publishYear}}/**/*","[甲]見本 12/2003/",{"writer":["甲"],"authors":["甲"],"seriesName":"見本","totalVolumes":12,"publishYear":2003}],
+  ["[{{authors}}*/","[甲/",{"writer":["甲"],"authors":["甲"]}],
+  ["**/*{{publishYear}}/","folder/2003/",{"publishYear":2003}],
+  ["[{{authors}}]{{seriesName}}全{{totalVolumes}}/**/{{publishYear}}/","[甲]見本全12/abc/2003/",{"writer":["甲"],"authors":["甲"],"seriesName":"見本","totalVolumes":12,"publishYear":2003}],
+  ["[{{authors}}]{{seriesName}} - 第{{volumeNumber}}巻/**/*","[甲]見本 - 第12巻/",{"writer":["甲"],"authors":["甲"],"seriesName":"見本","volumeNumber":12}],
+  ["{{seriesName}}({{volumeNumber}})/**/*","見本(12)/",{"seriesName":"見本","volumeNumber":12}],
+  ["{{seriesName}}年{{volumeNumber}}月号{{notes}}","見本年12月号注",{"seriesName":"見本","volumeNumber":12}],
+  ["{{seriesName}}年{{volumeNumber}}号{{notes}}","見本年12号注",{"seriesName":"見本","volumeNumber":12}],
+  ["{{seriesName}} {{volumeNumber}}/**/*","見本 12/",{"seriesName":"見本","volumeNumber":12}],
+  ["{{seriesName}}年{{volumeNumber}}","見本年12",{"seriesName":"見本","volumeNumber":12}],
+  ["regex:^\\[(?<junk>[^\\]\\[]+?)\\]\\[(?<authors>[^\\]]+?)\\](?<seriesName>.+?)(?<volumeNumber>\\d[^\\/]+?)\\[(?<notes>[^\\]\\[]+?)\\]\\/(?:.*)","[印][甲]見本 12 [注]/",{"writer":["甲"],"authors":["甲"],"seriesName":"見本","volumeNumber":12}],
+  ["regex:^\\[(?<junk>[^\\]\\[]+?)\\]\\[(?<authors>[^\\]]+?)\\](?<seriesName>.+?)[\\s\\(]?(?<volumeNumber>\\d[^\\/]+?)\\[(?<notes>[^\\]\\[]+?)\\]","[印][甲]見本 12 [注]",{"writer":["甲"],"authors":["甲"],"seriesName":"見本","volumeNumber":12}]
+]

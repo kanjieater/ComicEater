@@ -1,58 +1,43 @@
-FROM sitespeedio/node:ubuntu-22-04-nodejs-20.11.1
+# syntax=docker/dockerfile:1
+FROM rust:1.90-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target cargo build --release --locked && cp target/release/comiceater /comiceater
 
-# Set environment variables
-ENV DEBIAN_FRONTEND=noninteractive
+FROM debian:bookworm-slim AS runtime
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+RUN sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        p7zip-full \
+        unrar \
+        imagemagick \
+        webp \
+        libheif1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 1000 comiceater \
+    && useradd --system --uid 1000 --gid comiceater --home-dir /home/comiceater --create-home --shell /usr/sbin/nologin comiceater
 
-# Install necessary packages
-RUN apt-get update && \
-    apt-get install -y \
-    p7zip-full \
-    imagemagick \
-    unrar \
-    curl \
-    libx11-xcb1 \
-    libxcomposite1 \
-    libxcursor1 \
-    libxdamage1 \
-    libxi-dev \
-    libxtst-dev \
-    libnss3 \
-    libcups2 \
-    libxss1 \
-    libxrandr2 \
-    libasound2 \
-    libatk1.0-0 \
-    libatk-bridge2.0-0 \
-    libpangocairo-1.0-0 \
-    libgtk-3-0 \
-    libgbm1 \
-    build-essential \
-    pkg-config \
-    libwebp-dev \
-    && apt-get clean
+COPY --from=build /comiceater /usr/local/bin/comiceater
 
-WORKDIR /app
+USER 1000:1000
+WORKDIR /home/comiceater
 
-COPY package.json yarn.lock ./
+ENTRYPOINT ["/usr/local/bin/comiceater"]
+CMD ["--help"]
 
-RUN corepack enable && yarn -v
+# Opt-in Linux x86-64 image with the original neural upscaler and its models.
+FROM runtime AS waifu2x
+USER root
+ADD --checksum=sha256:848e0fba55657d34da90b775b8139e9806dc754798b029f95e106ba8850a731f https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20250915/waifu2x-ncnn-vulkan-20250915-linux.zip /opt/waifu2x.zip
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers \
+    && rm -rf /var/lib/apt/lists/* \
+    && 7z x -o/opt /opt/waifu2x.zip && rm /opt/waifu2x.zip \
+    && mv /opt/waifu2x-ncnn-vulkan-20250915-linux /opt/waifu2x \
+    && chmod -R a+rX /opt/waifu2x && chmod 755 /opt/waifu2x/waifu2x-ncnn-vulkan
+ENV CE_WAIFU2X=/opt/waifu2x/waifu2x-ncnn-vulkan
+USER 1000:1000
 
-RUN yarn set version stable && \
-    yarn install
-
-ARG PUID=1000
-ARG PGID=1000
-RUN groupadd -g $PGID appgroup && \
-    useradd -u $PUID -g $PGID -m appuser
-
-# TODO Combine apt with above
-# RUN apt update && apt -y install locales && locale-gen en_US.UTF-8
-# ENV LANG en_US.UTF-8
-# ENV LANGUAGE en_US:en
-# ENV LC_ALL en_US.UTF-8
-
-COPY . .
-
-# Default command
-CMD ["yarn", "main"]
-
+FROM runtime AS standard

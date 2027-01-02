@@ -1,0 +1,14 @@
+pub mod anilist;
+pub mod archive;
+pub mod cli;
+pub mod comic_info;
+pub mod config;
+pub mod covers;
+pub mod format;
+pub mod image_ops;
+pub mod komga;
+pub mod meta;
+mod rar_names;
+pub mod series;
+pub mod series_finder;
+pub mod utils;
