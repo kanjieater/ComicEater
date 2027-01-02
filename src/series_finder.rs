@@ -158,8 +158,15 @@ pub fn sanitize_authors(authors: &str, split_authors_by: &[String]) -> Vec<Strin
     if delims.is_empty() {
         return vec![authors.to_string()];
     }
-    let escaped = regex::escape(&delims);
-    let re = Regex::new(&format!("(?i)[{escaped}]")).unwrap();
+    thread_local! { static AUTHOR_SPLITS: RuleCache<Regex> = RuleCache::default(); }
+    let Some(re) = AUTHOR_SPLITS.with(|cache| {
+        cache.get(&delims, |d| {
+            let escaped = regex::escape(d);
+            Regex::new(&format!("(?i)[{escaped}]")).ok()
+        })
+    }) else {
+        return vec![authors.to_string()];
+    };
     // Keep the original fields for metadata and mapping. Only trim when formatting.
     re.split(authors).map(str::to_owned).collect()
 }
@@ -344,8 +351,22 @@ pub fn compile_pattern(pattern: &str) -> Result<(FancyRegex, Vec<String>)> {
         } else if let Some(cap) = bridge_re.captures(&reg_str) {
             let bridge = &cap["bridge"];
             if bridge.contains(' ') {
-                // Escape `]` and `\` inside character class
-                let safe_bridge = bridge.replace('\\', "\\\\").replace(']', "\\]");
+                // Undo pre-escaping before escaping character-class metacharacters
+                // (`\`, `[`, `]`, `-`, `^`) so `[...]`, `-`, and leading `^` stay literal.
+                let raw_bridge = bridge
+                    .replace("\\)", ")")
+                    .replace("\\(", "(")
+                    .replace("\\[", "[")
+                    .replace("\\]", "]")
+                    .replace("\\,", ",")
+                    .replace("\\.", ".");
+                let mut safe_bridge = String::with_capacity(raw_bridge.len());
+                for c in raw_bridge.chars() {
+                    if matches!(c, '\\' | '[' | ']' | '-' | '^') {
+                        safe_bridge.push('\\');
+                    }
+                    safe_bridge.push(c);
+                }
                 format!("(?:[{safe_bridge}]|[^/]?)+")
             } else {
                 "(?:[^/]?)+".to_string()
@@ -403,6 +424,7 @@ fn recover_mid_title_paren(value: &str) -> Option<(&str, &str)> {
 fn sanitize_groups(
     groups: &HashMap<String, String>,
     split_authors_by: &[String],
+    vol_preceded_by_open_paren: bool,
 ) -> Result<ContentMetaData> {
     static TRAILING_SINGLE_VOL: OnceLock<Regex> = OnceLock::new();
     let trailing_single = TRAILING_SINGLE_VOL
@@ -414,6 +436,7 @@ fn sanitize_groups(
     let mut meta = ContentMetaData::default();
     let mut recovered_title_tail: Option<String> = None;
     let has_publish_year = groups.contains_key("publishYear");
+    let has_explicit_sub_chapter = groups.contains_key("subChapter");
     for (key, value) in groups {
         match key.as_str() {
             "seriesName" => {
@@ -433,7 +456,7 @@ fn sanitize_groups(
                 // Check for a trailing single-volume override appended to a pack range
                 // (e.g. `v01-02 - 第01巻` or `vol 01-10] 第04巻 - 第04巻`).
                 let mut effective = value.as_str();
-                if groups.contains_key("seriesName") {
+                if vol_preceded_by_open_paren && groups.contains_key("seriesName") {
                     if let Some((tail, real_vol)) = recover_mid_title_paren(effective) {
                         recovered_title_tail = Some(tail.to_string());
                         effective = real_vol;
@@ -442,12 +465,14 @@ fn sanitize_groups(
 
                 if let Some(caps) = trailing_single.captures(effective) {
                     meta.volume_number = Some(caps[1].parse()?);
-                    if let Some(sub) = caps.get(2) {
-                        meta.sub_chapter = Some(sub.as_str().parse()?);
+                    if !has_explicit_sub_chapter {
+                        if let Some(sub) = caps.get(2) {
+                            meta.sub_chapter = Some(sub.as_str().parse()?);
+                        }
                     }
                 } else if let Some(caps) = decimal_vol.captures(effective.trim()) {
                     meta.volume_number = Some(caps[1].parse()?);
-                    if meta.sub_chapter.is_none() {
+                    if !has_explicit_sub_chapter {
                         meta.sub_chapter = Some(caps[2].parse()?);
                     }
                 } else {
@@ -529,7 +554,12 @@ pub fn get_file_metadata(
         if !all_present {
             continue;
         }
-        if let Ok(sanitized) = sanitize_groups(&groups, split_authors_by) {
+        let vol_preceded_by_open_paren = caps
+            .name("volumeNumber")
+            .is_some_and(|m| m.start() > 0 && archive_path.as_bytes()[m.start() - 1] == b'(');
+        if let Ok(sanitized) =
+            sanitize_groups(&groups, split_authors_by, vol_preceded_by_open_paren)
+        {
             if !sanitized.is_empty() {
                 content_meta = sanitized;
                 break;

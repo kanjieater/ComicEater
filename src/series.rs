@@ -15,6 +15,8 @@ pub struct IdentifiedArchive {
     pub cleaned_archive_path: String,
     pub metadata: ContentMetaData,
     pub output_file_path: PathBuf,
+    /// Present when this archive was produced by splitting a multi-volume or nested pack.
+    pub pack_root: Option<PathBuf>,
 }
 
 fn enhancements(cfg: &QueueFolderConfig) -> Vec<&'static str> {
@@ -61,31 +63,24 @@ pub fn identify_archive(
         cleaned_archive_path: cleaned,
         metadata,
         output_file_path: PathBuf::from(output_str),
+        pack_root: None,
     })
 }
 
 /// Mirror `getUnityMap`/`unifySeriesResults` in legacy `lib/series.js`:
-/// when multiple archives share a split-pack / subfolder under `root_for_relative`,
+/// when multiple archives were split from the same parent pack (`pack_root`),
 /// unify their `series_name` via `prefer_native` (unless explicitly overridden by `seriesMapping`)
-/// and recompute output paths so all volumes of a pack land in the same series folder.
-pub fn unify_series(
-    items: &mut [IdentifiedArchive],
-    qcfg: &QueueFolderConfig,
-    root_for_relative: &str,
-) {
-    let root = Path::new(root_for_relative);
+/// and recompute output paths so all volumes of that pack land in the same series folder.
+/// Unrelated books that merely share a queue subfolder are never unified.
+pub fn unify_series(items: &mut [IdentifiedArchive], qcfg: &QueueFolderConfig) {
     let mut group_names: HashMap<PathBuf, String> = HashMap::new();
     let mut group_counts: HashMap<PathBuf, usize> = HashMap::new();
 
     for item in items.iter() {
-        let Ok(rel) = item.archive_path.strip_prefix(root) else {
+        let Some(ref pack_root) = item.pack_root else {
             continue;
         };
-        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            continue;
-        };
-        let top = parent.to_path_buf();
-        *group_counts.entry(top.clone()).or_insert(0) += 1;
+        *group_counts.entry(pack_root.clone()).or_insert(0) += 1;
         if item.metadata.series_name_override == Some(true) {
             continue;
         }
@@ -98,7 +93,7 @@ pub fn unify_series(
             continue;
         };
         group_names
-            .entry(top)
+            .entry(pack_root.clone())
             .and_modify(|existing| {
                 if let Some(chosen) = prefer_native(
                     Some(existing.as_str()),
@@ -115,16 +110,13 @@ pub fn unify_series(
         if item.metadata.series_name_override == Some(true) {
             continue;
         }
-        let Ok(rel) = item.archive_path.strip_prefix(root) else {
+        let Some(ref pack_root) = item.pack_root else {
             continue;
         };
-        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            continue;
-        };
-        if group_counts.get(parent).copied().unwrap_or(0) < 2 {
+        if group_counts.get(pack_root).copied().unwrap_or(0) < 2 {
             continue;
         }
-        let Some(unified) = group_names.get(parent) else {
+        let Some(unified) = group_names.get(pack_root) else {
             continue;
         };
         if item.metadata.series_name.as_deref() == Some(unified.as_str()) {

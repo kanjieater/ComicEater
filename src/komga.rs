@@ -251,10 +251,7 @@ impl KomgaClient {
             };
             for archive in archives {
                 let sidecar = archive.with_extension("png");
-                if SUPPORTED_IMAGE_EXTENSIONS
-                    .iter()
-                    .any(|ext| archive.with_extension(ext).exists())
-                {
+                if has_existing_sidecar(&archive) {
                     continue;
                 }
                 match extract_and_censor_cover(&archive, offset, tmp_root, &sidecar) {
@@ -265,6 +262,33 @@ impl KomgaClient {
         }
         Ok(processed)
     }
+}
+
+fn has_existing_sidecar(archive: &Path) -> bool {
+    let parent = archive
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let other = entry.path();
+        if other.file_stem() == archive.file_stem()
+            && other
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| {
+                    SUPPORTED_IMAGE_EXTENSIONS
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(ext))
+                })
+            && entry.file_type().is_ok_and(|ft| ft.is_file())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn match_censor_tag(tags: &[String], censor_tag: &str) -> Option<usize> {

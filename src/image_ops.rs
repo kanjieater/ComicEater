@@ -209,17 +209,40 @@ fn upscale_neural(dir: &Path, program: &std::ffi::OsStr) -> Result<()> {
         );
         let name = index.to_string();
         let ext = safe_image_ext(&page).to_ascii_lowercase();
-        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        let needs_orient = if matches!(ext.as_str(), "jpg" | "jpeg" | "webp") {
+            let tmp = create_safe_im_dir()?;
+            let input = stage_im_input(&page, tmp.path(), "input")?;
+            Command::new("identify")
+                .args(["-format", "%[EXIF:Orientation]\n"])
+                .arg(&input)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    s.lines().next().map(|l| l.trim().to_string())
+                })
+                .is_some_and(|orient| !orient.is_empty() && orient != "1" && orient != "0")
+        } else {
+            false
+        };
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") && !needs_orient {
             stage_im_input(&page, src.path(), &name)?;
         } else {
             let tmp = create_safe_im_dir()?;
             let input = stage_im_input(&page, tmp.path(), "input")?;
-            let status = Command::new("convert")
+            let output = Command::new("convert")
                 .arg(input)
                 .arg("-auto-orient")
                 .arg(src.path().join(format!("{name}.png")))
-                .status()?;
-            anyhow::ensure!(status.success(), "Cannot prepare page for waifu2x");
+                .output()
+                .context("Failed to execute ImageMagick `convert` for waifu2x staging")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Cannot prepare page `{}` for waifu2x: {}",
+                page.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
         plan.push((page, target, dst.path().join(format!("{name}.png"))));
     }
@@ -299,11 +322,14 @@ fn transform_images(dir: &Path, trim: bool, upscale: bool, split: bool) -> Resul
         if split {
             let output = Command::new("convert")
                 .arg(&measure_target)
-                .args(["-auto-orient", "-format", "%w %h", "info:"])
+                .args(["-auto-orient", "-format", "%w %h\n", "info:"])
                 .output()?;
             anyhow::ensure!(output.status.success(), "Cannot measure {}", path.display());
             let size = std::str::from_utf8(&output.stdout)?;
-            let (w, h) = size.split_once(' ').context("Missing page dimensions")?;
+            let first_line = size.lines().next().unwrap_or("").trim();
+            let (w, h) = first_line
+                .split_once(' ')
+                .context("Missing page dimensions")?;
             pages.push((path.clone(), w.parse::<u32>()?, h.parse::<u32>()?));
         }
         if upscale || trim {

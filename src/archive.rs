@@ -6,6 +6,7 @@ use crate::utils::{clamp_filename_bytes, get_path_data, is_os_junk};
 use anyhow::{anyhow, Context, Result};
 use fs2::FileExt;
 use rustix::fs::{renameat_with, RenameFlags, CWD};
+use rustix::io::Errno;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
@@ -47,7 +48,27 @@ pub fn acquire_lock(lock_path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Move a file safely across filesystems (`EXDEV` fallback to copy + fsync + unlink).
+fn is_renameat_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error().map(Errno::from_raw_os_error),
+        Some(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
+    )
+}
+
+/// Prefix relative paths with `./` so `7z` never interprets a leading `@` as a listfile.
+fn seven_zip_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.to_string_lossy().starts_with('@') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Move a file safely across filesystems (`EXDEV` fallback to copy + fsync + unlink),
+/// and fall back gracefully on filesystems (SMB/exFAT/FUSE) that lack `renameat2` flags.
 pub fn move_file(from: &Path, to: &Path, overwrite: bool) -> std::result::Result<(), MoveError> {
     if from == to {
         return Ok(());
@@ -58,8 +79,37 @@ pub fn move_file(from: &Path, to: &Path, overwrite: bool) -> std::result::Result
         if overwrite {
             fs::rename(source, to)
         } else {
-            renameat_with(CWD, source, CWD, to, RenameFlags::NOREPLACE)
+            match renameat_with(CWD, source, CWD, to, RenameFlags::NOREPLACE)
                 .map_err(std::io::Error::from)
+            {
+                Err(e) if is_renameat_unsupported(&e) => {
+                    if source.is_file() {
+                        match fs::hard_link(source, to) {
+                            Ok(()) => fs::remove_file(source),
+                            Err(he) if he.kind() == std::io::ErrorKind::AlreadyExists => Err(he),
+                            Err(he) if he.kind() == std::io::ErrorKind::CrossesDevices => Err(he),
+                            Err(_) => {
+                                if to.try_exists()? {
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::AlreadyExists,
+                                        "destination exists",
+                                    ))
+                                } else {
+                                    fs::rename(source, to)
+                                }
+                            }
+                        }
+                    } else if to.try_exists()? {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "destination exists",
+                        ))
+                    } else {
+                        fs::rename(source, to)
+                    }
+                }
+                other => other,
+            }
         }
     };
     let result = match publish(from) {
@@ -145,12 +195,13 @@ pub fn find_archives(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
 
 /// Direct process invocation without shell interpolation (safe with `*`, `'`, spaces, Japanese chars).
 pub fn validate_archive(archive_path: &Path) -> Result<ArchiveBackend> {
+    let sz_path = seven_zip_path(archive_path);
     let status_7z = Command::new("7z")
         .arg("t")
         .arg("-p")
         .arg("-spd")
         .arg("--")
-        .arg(archive_path)
+        .arg(&sz_path)
         .output()
         .context("Failed to execute `7z`")?;
     if status_7z.status.success() {
@@ -202,6 +253,171 @@ pub fn fix_extracted_permissions(root: &Path) -> Result<()> {
     repair(root)
 }
 
+#[derive(Debug)]
+struct RawArchiveEntry {
+    path: String,
+    is_dir: bool,
+    is_link: bool,
+}
+
+fn list_raw_entries_7z(archive_path: &Path) -> Result<Vec<RawArchiveEntry>> {
+    let sz_path = seven_zip_path(archive_path);
+    let output = Command::new("7z")
+        .arg("l")
+        .arg("-p")
+        .arg("-slt")
+        .arg("-spd")
+        .arg("--")
+        .arg(&sz_path)
+        .output()
+        .context("Failed to execute `7z l -slt`")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Failed to list archive `{}`: {}",
+        archive_path.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut entries = Vec::new();
+    let mut in_entries = false;
+    let mut current_path: Option<String> = None;
+    let mut is_dir = false;
+    let mut is_link = false;
+
+    for line in stdout.lines() {
+        if line == "----------" {
+            in_entries = true;
+            continue;
+        }
+        if !in_entries {
+            continue;
+        }
+        if line.is_empty() {
+            if let Some(path) = current_path.take() {
+                entries.push(RawArchiveEntry {
+                    path,
+                    is_dir,
+                    is_link,
+                });
+            }
+            is_dir = false;
+            is_link = false;
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("Path = ") {
+            current_path = Some(p.to_string());
+        } else if let Some(f) = line.strip_prefix("Folder = ") {
+            is_dir = f.trim() == "+";
+        } else if let Some(a) = line.strip_prefix("Attributes = ") {
+            // Unix symlink mode is a 10-char string starting with 'l' (e.g. `lrwxrwxrwx`)
+            if a.split_whitespace()
+                .any(|tok| tok.len() == 10 && tok.starts_with('l'))
+            {
+                is_link = true;
+            }
+        } else if let Some(s) = line.strip_prefix("Symbolic Link = ") {
+            if !s.trim().is_empty() {
+                is_link = true;
+            }
+        }
+    }
+    if let Some(path) = current_path {
+        entries.push(RawArchiveEntry {
+            path,
+            is_dir,
+            is_link,
+        });
+    }
+    Ok(entries)
+}
+
+fn list_raw_entries_unrar(archive_path: &Path) -> Result<Vec<RawArchiveEntry>> {
+    let rar_out = Command::new("unrar")
+        .arg("lt")
+        .arg("-p-")
+        .arg("--")
+        .arg(archive_path)
+        .output()
+        .context("Failed to execute `unrar lt`")?;
+    if !rar_out.status.success() {
+        return Err(anyhow!(
+            "unrar failed to list archive `{}`: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&rar_out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&rar_out.stdout);
+    let mut entries = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut is_dir = false;
+    let mut is_link = false;
+    let flush = |entries: &mut Vec<RawArchiveEntry>,
+                 current_name: &mut Option<String>,
+                 is_dir: &mut bool,
+                 is_link: &mut bool| {
+        if let Some(path) = current_name.take() {
+            entries.push(RawArchiveEntry {
+                path,
+                is_dir: *is_dir,
+                is_link: *is_link,
+            });
+        }
+        *is_dir = false;
+        *is_link = false;
+    };
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            flush(&mut entries, &mut current_name, &mut is_dir, &mut is_link);
+            continue;
+        }
+        let trimmed_start = line.trim_start();
+        if let Some(name) = trimmed_start.strip_prefix("Name: ") {
+            flush(&mut entries, &mut current_name, &mut is_dir, &mut is_link);
+            current_name = Some(name.to_string());
+        } else if let Some(kind) = trimmed_start.strip_prefix("Type: ") {
+            let k = kind.trim();
+            if k.eq_ignore_ascii_case("Directory") {
+                is_dir = true;
+            } else if !k.eq_ignore_ascii_case("File") {
+                // Reject SymLink, HardLink, or any other non-file/non-directory entry
+                is_link = true;
+            }
+        }
+    }
+    flush(&mut entries, &mut current_name, &mut is_dir, &mut is_link);
+    Ok(entries)
+}
+
+fn validate_raw_entries(entries: &[RawArchiveEntry]) -> Result<()> {
+    let mut file_paths = HashSet::new();
+    for entry in entries {
+        anyhow::ensure!(
+            !entry.is_link,
+            "Unsupported symlink/special archive entry: {}",
+            entry.path
+        );
+        let normalized = entry.path.replace('\\', "/");
+        let path = PathBuf::from(&normalized);
+        anyhow::ensure!(
+            !path.is_absolute()
+                && !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir),
+            "Unsafe archive entry: {}",
+            entry.path
+        );
+        if !entry.is_dir {
+            anyhow::ensure!(
+                file_paths.insert(path),
+                "Duplicate archive entry: {}",
+                entry.path
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn extract_archive(
     archive_path: &Path,
     dest_dir: &Path,
@@ -210,20 +426,11 @@ pub fn extract_archive(
     let staged = crate::rar_names::stage_legacy_names(archive_path)?;
     let archive_path = staged.as_ref().map_or(archive_path, |f| f.path());
     fs::create_dir_all(dest_dir)?;
-    if backend == ArchiveBackend::SevenZip {
-        let mut paths = HashSet::new();
-        for entry in list_archive_contents(archive_path)? {
-            let path = PathBuf::from(&entry);
-            anyhow::ensure!(
-                !path.is_absolute()
-                    && !path
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir),
-                "Unsafe archive entry: {entry}"
-            );
-            anyhow::ensure!(paths.insert(path), "Duplicate archive entry: {entry}");
-        }
-    }
+    let raw_entries = match backend {
+        ArchiveBackend::SevenZip => list_raw_entries_7z(archive_path)?,
+        ArchiveBackend::Unrar => list_raw_entries_unrar(archive_path)?,
+    };
+    validate_raw_entries(&raw_entries)?;
     let output = match backend {
         ArchiveBackend::SevenZip => Command::new("7z")
             .arg("x")
@@ -240,6 +447,7 @@ pub fn extract_archive(
             .arg("-p-")
             .arg("-y")
             .arg("-o-")
+            .arg("-ol-")
             .arg("--")
             .arg(archive_path)
             .arg(format!("{}/", dest_dir.display()))
@@ -261,53 +469,12 @@ pub fn extract_archive(
 pub fn list_archive_contents_unrar(archive_path: &Path) -> Result<Vec<String>> {
     let staged = crate::rar_names::stage_legacy_names(archive_path)?;
     let archive_path = staged.as_ref().map_or(archive_path, |f| f.path());
-    let rar_out = Command::new("unrar")
-        .arg("lt")
-        .arg("-p-")
-        .arg("--")
-        .arg(archive_path)
-        .output()
-        .context("Failed to execute `unrar lt`")?;
-    if !rar_out.status.success() {
-        return Err(anyhow!(
-            "unrar failed to list archive `{}`: {}",
-            archive_path.display(),
-            String::from_utf8_lossy(&rar_out.stderr).trim()
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&rar_out.stdout);
-    let mut files = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut is_file = false;
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            if let Some(name) = current_name.take() {
-                if is_file && !is_os_junk(Path::new(&name)) {
-                    files.push(name);
-                }
-            }
-            is_file = false;
-            continue;
-        }
-        let trimmed_start = line.trim_start();
-        if let Some(name) = trimmed_start.strip_prefix("Name: ") {
-            if let Some(prev) = current_name.take() {
-                if is_file && !is_os_junk(Path::new(&prev)) {
-                    files.push(prev);
-                }
-            }
-            current_name = Some(name.to_string());
-            is_file = false;
-        } else if let Some(kind) = trimmed_start.strip_prefix("Type: ") {
-            is_file = kind.trim().eq_ignore_ascii_case("File");
-        }
-    }
-    if let Some(name) = current_name {
-        if is_file && !is_os_junk(Path::new(&name)) {
-            files.push(name);
-        }
-    }
+    let entries = list_raw_entries_unrar(archive_path)?;
+    let mut files: Vec<String> = entries
+        .into_iter()
+        .filter(|e| !e.is_dir && !e.is_link && !is_os_junk(Path::new(&e.path)))
+        .map(|e| e.path)
+        .collect();
     files.sort_by(|a, b| natord::compare(a, b));
     Ok(files)
 }
@@ -316,50 +483,12 @@ pub fn list_archive_contents_unrar(archive_path: &Path) -> Result<Vec<String>> {
 pub fn list_archive_contents(archive_path: &Path) -> Result<Vec<String>> {
     let staged = crate::rar_names::stage_legacy_names(archive_path)?;
     let archive_path = staged.as_ref().map_or(archive_path, |f| f.path());
-    let output = Command::new("7z")
-        .arg("l")
-        .arg("-p")
-        .arg("-slt")
-        .arg("-spd")
-        .arg("--")
-        .arg(archive_path)
-        .output()
-        .context("Failed to execute `7z l -slt`")?;
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut files = Vec::new();
-        let mut in_entries = false;
-        let mut current_path: Option<String> = None;
-        let mut is_folder = false;
-
-        for line in stdout.lines() {
-            if line == "----------" {
-                in_entries = true;
-                continue;
-            }
-            if !in_entries {
-                continue;
-            }
-            if line.is_empty() {
-                if let Some(p) = current_path.take() {
-                    if !is_folder && !is_os_junk(Path::new(&p)) {
-                        files.push(p);
-                    }
-                }
-                is_folder = false;
-                continue;
-            }
-            if let Some(p) = line.strip_prefix("Path = ") {
-                current_path = Some(p.to_string());
-            } else if let Some(f) = line.strip_prefix("Folder = ") {
-                is_folder = f.trim() == "+";
-            }
-        }
-        if let Some(p) = current_path {
-            if !is_folder && !is_os_junk(Path::new(&p)) {
-                files.push(p);
-            }
-        }
+    if let Ok(entries) = list_raw_entries_7z(archive_path) {
+        let mut files: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && !is_os_junk(Path::new(&e.path)))
+            .map(|e| e.path)
+            .collect();
         files.sort_by(|a, b| natord::compare(a, b));
         return Ok(files);
     }
@@ -369,9 +498,8 @@ pub fn list_archive_contents(archive_path: &Path) -> Result<Vec<String>> {
     }
 
     Err(anyhow!(
-        "Failed to list archive `{}`: {}",
-        archive_path.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
+        "Failed to list archive `{}`",
+        archive_path.display()
     ))
 }
 
@@ -459,6 +587,8 @@ pub fn zip_directory_to_cbz(source_dir: &Path, dest_cbz: &Path) -> Result<()> {
     if let Some(parent) = dest_cbz.parent() {
         fs::create_dir_all(parent)?;
     }
+    let sz_dest = seven_zip_path(dest_cbz);
+    let sz_src = seven_zip_path(source_dir);
     let output = Command::new("7z")
         .arg("a")
         .arg("-tzip")
@@ -466,8 +596,8 @@ pub fn zip_directory_to_cbz(source_dir: &Path, dest_cbz: &Path) -> Result<()> {
         .arg("-mmt1")
         .arg("-spd")
         .arg("--")
-        .arg(dest_cbz)
-        .arg(source_dir)
+        .arg(&sz_dest)
+        .arg(&sz_src)
         .output()
         .context("Failed to execute `7z a`")?;
     if !output.status.success() {
@@ -603,9 +733,23 @@ pub fn clean_extracted_dir(original_dir: &Path, cfg: &SeriesFolderConfig) -> Res
         move_plan.push((src.clone(), cleaned));
     }
 
-    for (from, to) in &move_plan {
-        if from != to {
-            move_file(from, to, false)?;
+    // Two-phase staging avoids spurious Duplicate errors on non-colliding rename chains
+    // (e.g. `aabb.jpg -> ab.jpg` and `ab.jpg -> empty.jpg`).
+    let pending: Vec<&(PathBuf, PathBuf)> =
+        move_plan.iter().filter(|(from, to)| from != to).collect();
+    if !pending.is_empty() {
+        let stage_parent = original_dir.parent().unwrap_or(original_dir);
+        let stage = tempfile::Builder::new()
+            .prefix(".comiceater-clean-")
+            .tempdir_in(stage_parent)?;
+        let mut staged_moves = Vec::with_capacity(pending.len());
+        for (idx, (from, to)) in pending.iter().enumerate() {
+            let mid = stage.path().join(idx.to_string());
+            move_file(from, &mid, false)?;
+            staged_moves.push((mid, to));
+        }
+        for (mid, to) in staged_moves {
+            move_file(&mid, to, false)?;
         }
     }
     let _ = remove_empty_dirs(original_dir, None);
@@ -867,10 +1011,23 @@ fn convert_inner(
         );
         // For a loose pack the published directory may have the same name as the input.
         if target == source {
-            // Exchange the directories atomically. Dropping the staging directory
-            // then removes the original, with no interval where the input is absent.
-            renameat_with(CWD, &work, CWD, source, RenameFlags::EXCHANGE)?;
-            return Ok(outputs);
+            // Prefer atomic exchange; fall back to two-step backup rename on filesystems
+            // (SMB/exFAT/FUSE) that lack `RENAME_EXCHANGE`.
+            match renameat_with(CWD, &work, CWD, source, RenameFlags::EXCHANGE)
+                .map_err(std::io::Error::from)
+            {
+                Ok(()) => return Ok(outputs),
+                Err(e) if is_renameat_unsupported(&e) => {
+                    let backup = tmp.path().join("original-backup");
+                    fs::rename(source, &backup)?;
+                    if let Err(err) = fs::rename(&work, source) {
+                        let _ = fs::rename(&backup, source);
+                        return Err(err.into());
+                    }
+                    return Ok(outputs);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         move_file(&work, &target, false)?;
     }

@@ -1012,17 +1012,23 @@ fn unify_series_prefers_native_title_across_split_pack_siblings() {
     .unwrap();
     let q = &cfg.queue_folders[0];
     let root = Path::new(&q.queue_path);
-    let mut items = vec![
-        identify_archive(
-            &root.join("ExamplePack/ExamplePack v01.cbz"),
-            q,
-            &q.queue_path,
-        )
-        .unwrap(),
-        identify_archive(&root.join("ExamplePack/見本 第02巻.cbz"), q, &q.queue_path).unwrap(),
-        // Standalone top-level file is not merged with the subfolder pack.
-        identify_archive(&root.join("OtherSeries v01.cbz"), q, &q.queue_path).unwrap(),
-    ];
+    let pack = root.join("ExamplePack.zip");
+    let mut split_1 = identify_archive(
+        &root.join("ExamplePack/ExamplePack v01.cbz"),
+        q,
+        &q.queue_path,
+    )
+    .unwrap();
+    split_1.pack_root = Some(pack.clone());
+    let mut split_2 =
+        identify_archive(&root.join("ExamplePack/見本 第02巻.cbz"), q, &q.queue_path).unwrap();
+    split_2.pack_root = Some(pack);
+    // Unrelated books sharing a queue subfolder (including junk-stripped `[Raw]/`)
+    // have `pack_root: None` and must never be unified into one series.
+    let raw_a = identify_archive(&root.join("[Raw]/作品A v01.cbz"), q, &q.queue_path).unwrap();
+    let raw_b = identify_archive(&root.join("[Raw]/作品B v01.cbz"), q, &q.queue_path).unwrap();
+    let mut items = vec![split_1, split_2, raw_a, raw_b];
+
     assert!(items[0]
         .output_file_path
         .ends_with("ExamplePack/ExamplePack - 第01巻.cbz"));
@@ -1030,7 +1036,7 @@ fn unify_series_prefers_native_title_across_split_pack_siblings() {
         .output_file_path
         .ends_with("見本/見本 - 第02巻.cbz"));
 
-    comiceater::series::unify_series(&mut items, q, &q.queue_path);
+    comiceater::series::unify_series(&mut items, q);
 
     assert!(items[0]
         .output_file_path
@@ -1040,7 +1046,45 @@ fn unify_series_prefers_native_title_across_split_pack_siblings() {
         .ends_with("見本/見本 - 第02巻.cbz"));
     assert!(items[2]
         .output_file_path
-        .ends_with("OtherSeries/OtherSeries - 第01巻.cbz"));
+        .ends_with("作品A/作品A - 第01巻.cbz"));
+    assert!(items[3]
+        .output_file_path
+        .ends_with("作品B/作品B - 第01巻.cbz"));
+}
+
+#[test]
+fn clean_extracted_dir_handles_non_colliding_rename_chains() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("book");
+    fs::create_dir(&work).unwrap();
+    let png = image("png:-");
+    // With `junkToFilter: ["ab"]`, `aabb1.png` -> `ab1.png` and `ab1.png` -> `1.png`.
+    fs::write(work.join("aabb1.png"), &png).unwrap();
+    fs::write(work.join("ab1.png"), &png).unwrap();
+    let mut cfg = config();
+    cfg.junk_to_filter = vec!["ab".into()];
+    comiceater::archive::clean_extracted_dir(&work, &cfg).unwrap();
+    assert!(work.join("ab1.png").is_file());
+    assert!(work.join("1.png").is_file());
+}
+
+#[test]
+fn extract_archive_rejects_os_junk_path_traversal() {
+    let dir = tempdir().unwrap();
+    let bad_zip = dir.path().join("traversal.zip");
+    fs::write(
+        &bad_zip,
+        zip(&[("../.DS_Store", b"x"), ("01.png", &image("png:-"))]),
+    )
+    .unwrap();
+    let dest = dir.path().join("out");
+    let err = comiceater::archive::extract_archive(
+        &bad_zip,
+        &dest,
+        comiceater::archive::ArchiveBackend::SevenZip,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Unsafe archive entry"), "{err}");
 }
 
 #[test]

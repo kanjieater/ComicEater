@@ -915,3 +915,27 @@ fn chapter_fallback_does_not_corrupt_magazine_year_only_match() {
         item.output_file_path.display()
     );
 }
+
+#[test]
+fn compile_pattern_escapes_character_class_metacharacters_in_spaced_bridges() {
+    for (pat, sample, expected_series) in [
+        ("{{authors}} [{{seriesName}}]", "甲 [作品名]", "作品名"),
+        ("{{seriesName}} 第- {{volumeNumber}}", "作品 第- 03", "作品"),
+        ("{{seriesName}} ] {{volumeNumber}}", "作品 ] 02", "作品"),
+    ] {
+        let m = get_file_metadata(sample, &[pat.to_string()], &[], &HashMap::new());
+        assert_eq!(m.series_name.as_deref(), Some(expected_series), "{pat}");
+    }
+    // Escaped bridge character classes still respect `/` directory boundaries.
+    let (re, _) =
+        comiceater::series_finder::compile_pattern("{{seriesName}} 第- {{volumeNumber}}").unwrap();
+    assert!(!re.is_match("dir/作品 第- 03").unwrap());
+}
+
+#[test]
+fn mid_title_paren_recovery_requires_an_actual_open_paren() {
+    let pat = "{{seriesName}} - {{volumeNumber}}".to_string();
+    let m = get_file_metadata("Title - 30%)Sub 2", &[pat], &[], &HashMap::new());
+    assert_eq!(m.series_name.as_deref(), Some("Title"));
+    assert_eq!(m.volume_number, Some(30));
+}

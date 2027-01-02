@@ -178,7 +178,6 @@ pub async fn run(cli: Cli) -> Result<()> {
                     Err(e) => error!("Failed to identify `{}`: {e}", a.display()),
                 }
             }
-            unify_series(&mut identified, qcfg, &qcfg.queue_path);
             enrich_with_anilist(&mut identified, qcfg).await?;
             for item in &identified {
                 info!(
@@ -354,11 +353,16 @@ pub async fn run(cli: Cli) -> Result<()> {
                     continue;
                 }
             };
-            let mut cbz_paths = Vec::new();
+            let mut cbz_paths: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
             if cli.maintain_collection {
                 for a in archives {
                     match convert_to_cbz(&a, &qcfg.series, true) {
-                        Ok(outs) => cbz_paths.extend(outs),
+                        Ok(outs) => {
+                            let pack_root = (outs.len() > 1).then(|| a.clone());
+                            for out in outs {
+                                cbz_paths.push((out, pack_root.clone()));
+                            }
+                        }
                         Err(e) => {
                             error!("CBZ conversion failed for `{}`: {e:#}", a.display());
                             failures += 1;
@@ -366,7 +370,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     }
                 }
             } else {
-                cbz_paths = archives;
+                cbz_paths = archives.into_iter().map(|a| (a, None)).collect();
             }
 
             let mut identified = Vec::new();
@@ -376,16 +380,19 @@ pub async fn run(cli: Cli) -> Result<()> {
                 naming.series.upscale = false;
                 naming.series.split_pages = false;
             }
-            for cbz in cbz_paths {
+            for (cbz, pack_root) in cbz_paths {
                 match identify_archive(&cbz, &naming, &qcfg.maintenance_folder) {
-                    Ok(id) => identified.push(id),
+                    Ok(mut id) => {
+                        id.pack_root = pack_root;
+                        identified.push(id);
+                    }
                     Err(e) => {
                         error!("Series identification failed for `{}`: {e}", cbz.display());
                         failures += 1;
                     }
                 }
             }
-            unify_series(&mut identified, &naming, &qcfg.maintenance_folder);
+            unify_series(&mut identified, &naming);
             enrich_with_anilist(&mut identified, &naming).await?;
             let results = move_identified_archives(&identified, &mpath);
             for (item, result) in identified.iter().zip(results) {
@@ -429,9 +436,16 @@ pub async fn run(cli: Cli) -> Result<()> {
         if cli.maintain_collection && !cli.offline {
             if let Some(ref komga_cfg) = config.komga {
                 if let Ok(client) = KomgaClient::from_config(komga_cfg) {
-                    let tmp_root = std::env::temp_dir().join("comiceater-covers");
-                    if let Err(e) = client.handle_tagged_covers(&tmp_root).await {
-                        warn!("Komga tagged cover handling failed: {e}");
+                    match tempfile::Builder::new()
+                        .prefix("comiceater-covers-")
+                        .tempdir()
+                    {
+                        Ok(tmp_root) => {
+                            if let Err(e) = client.handle_tagged_covers(tmp_root.path()).await {
+                                warn!("Komga tagged cover handling failed: {e}");
+                            }
+                        }
+                        Err(e) => warn!("Failed to create temp dir for Komga covers: {e}"),
                     }
                     if let Err(e) = client.scan_matching_libraries(&touched_series_roots).await {
                         warn!("Komga library scan failed: {e}");
