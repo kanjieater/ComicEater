@@ -1001,3 +1001,68 @@ fn neural_upscale_uses_separate_staging_and_requires_all_pages() {
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 42);
     }
 }
+
+#[test]
+fn unify_series_prefers_native_title_across_split_pack_siblings() {
+    let cfg = ResolvedConfig::from_yaml_str(
+        include_str!("fixtures/ComicEater.sample.yml"),
+        "config.yml",
+        &CliOverrides::default(),
+    )
+    .unwrap();
+    let q = &cfg.queue_folders[0];
+    let root = Path::new(&q.queue_path);
+    let mut items = vec![
+        identify_archive(
+            &root.join("ExamplePack/ExamplePack v01.cbz"),
+            q,
+            &q.queue_path,
+        )
+        .unwrap(),
+        identify_archive(&root.join("ExamplePack/見本 第02巻.cbz"), q, &q.queue_path).unwrap(),
+        // Standalone top-level file is not merged with the subfolder pack.
+        identify_archive(&root.join("OtherSeries v01.cbz"), q, &q.queue_path).unwrap(),
+    ];
+    assert!(items[0]
+        .output_file_path
+        .ends_with("ExamplePack/ExamplePack - 第01巻.cbz"));
+    assert!(items[1]
+        .output_file_path
+        .ends_with("見本/見本 - 第02巻.cbz"));
+
+    comiceater::series::unify_series(&mut items, q, &q.queue_path);
+
+    assert!(items[0]
+        .output_file_path
+        .ends_with("見本/見本 - 第01巻.cbz"));
+    assert!(items[1]
+        .output_file_path
+        .ends_with("見本/見本 - 第02巻.cbz"));
+    assert!(items[2]
+        .output_file_path
+        .ends_with("OtherSeries/OtherSeries - 第01巻.cbz"));
+}
+
+#[test]
+fn metadata_writer_falls_back_to_filename_title_when_title_conventions_empty() {
+    let dir = tempdir().unwrap();
+    let cbz = dir.path().join("見本 v04.cbz");
+    fs::write(&cbz, zip(&[("01.png", &image("png:-"))])).unwrap();
+    let cfg = ResolvedConfig::from_yaml_str(
+        r#"
+seriesFolders:
+  - seriesRoot: books
+    filePatterns: ['{{seriesName}} v{{volumeNumber}}']
+    outputNamingConventions: ['{{seriesRoot}}{{seriesName}}/{{fileName}}']
+"#,
+        "config.yml",
+        &CliOverrides::default(),
+    )
+    .unwrap();
+    comiceater::meta::write_metadata(&cbz, &cfg.series_folders[0], dir.path().to_str().unwrap())
+        .unwrap();
+    let xml = String::from_utf8(contents(&cbz, "ComicInfo.xml")).unwrap();
+    assert!(xml.contains("<Title>見本 v04</Title>"), "{xml}");
+    assert!(xml.contains("<Series>見本</Series>"), "{xml}");
+    assert!(xml.contains("<Number>4</Number>"), "{xml}");
+}

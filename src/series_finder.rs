@@ -166,55 +166,80 @@ pub fn sanitize_authors(authors: &str, split_authors_by: &[String]) -> Vec<Strin
 
 /// Parse volume string (e.g. `v01w-02s`, `01w`, `01-13`, `13c`, `v04b (1)`).
 pub fn sanitize_volumes(volume: &str) -> Result<(u32, Option<String>, Option<Vec<VolumeEntry>>)> {
+    sanitize_volumes_with_context(volume, false)
+}
+
+fn sanitize_volumes_with_context(
+    volume: &str,
+    has_publish_year: bool,
+) -> Result<(u32, Option<String>, Option<Vec<VolumeEntry>>)> {
     // A dated issue uses both numbers in the legacy range naming template.
     // Only accept the date as the whole capture, never from a release note.
     static DATED_ISSUE: OnceLock<Regex> = OnceLock::new();
     let dated_issue = DATED_ISSUE
-        .get_or_init(|| Regex::new(r"^[0-9]{1,2}月[0-9]{1,2}日号?$").unwrap())
+        .get_or_init(|| Regex::new(r"^[0-9]{1,2}月[0-9]{1,2}日(?:増刊|合併)?号?$").unwrap())
         .is_match(volume.trim());
     static VOL_RE: OnceLock<FancyRegex> = OnceLock::new();
     let re =
         VOL_RE.get_or_init(|| FancyRegex::new(r"[0-9]+(?:[A-Za-z_](?![A-Za-z0-9_]))?").unwrap());
 
-    let mut entries = Vec::new();
+    let mut entries: Vec<VolumeEntry> = Vec::new();
     let mut end = 0;
     for m in re.find_iter(volume) {
         let m = m?;
-        let gap = volume[end..m.start()].trim();
-        if end > 0
-            && !dated_issue
-            && !matches!(
+        let raw_gap = &volume[end..m.start()];
+        let gap = raw_gap.trim();
+        let token = m.as_str();
+        let last = token.chars().last().unwrap();
+        let (num, variant) = if last.is_ascii_alphabetic() || last == '_' {
+            (
+                token[..token.len() - 1].parse::<u32>()?,
+                Some(last.to_string()),
+            )
+        } else {
+            (token.parse::<u32>()?, None)
+        };
+        if end > 0 && !dated_issue {
+            let explicit_sep = matches!(
                 gap,
                 "・" | "-" | "–" | "—" | "~" | "〜" | "～" | "ー" | "to"
-            )
-        {
-            break;
+            ) || (gap == "+"
+                && entries.last().is_some_and(|prev| prev.volume_number < 1000)
+                && num < 1000);
+            // Magazines commonly use underscore/space between issue numbers (e.g. `2023-06_07` -> `06 07`).
+            // Only accept whitespace separation for short issue tokens without trailing units or author text.
+            let trailing = volume[m.end()..].trim();
+            let digit_len = token.chars().take_while(|c| c.is_ascii_digit()).count();
+            let trailing_is_tag = trailing.is_empty()
+                || matches!(
+                    trailing.to_ascii_lowercase().as_str(),
+                    "fix" | "hq" | "complete" | "dc" | "incomplete" | "complete dc"
+                );
+            let magazine_space_sep = has_publish_year
+                && !raw_gap.is_empty()
+                && gap.is_empty()
+                && digit_len <= 2
+                && num <= 53
+                && !volume[m.end()..].starts_with(|c: char| c.is_ascii_alphabetic())
+                && trailing_is_tag;
+            if !explicit_sep && !magazine_space_sep {
+                break;
+            }
         }
         // Legacy templates can capture arbitrary prefixes, including the title
         // in a magazine name with no separator before the issue number.
         end = m.end();
-        let token = m.as_str();
-        let last = token.chars().last().unwrap();
-        if last.is_ascii_alphabetic() || last == '_' {
-            let num: u32 = token[..token.len() - 1].parse()?;
-            entries.push(VolumeEntry {
-                volume_number: num,
-                volume_variant: Some(last.to_string()),
-            });
-        } else {
-            let num: u32 = token.parse()?;
-            entries.push(VolumeEntry {
-                volume_number: num,
-                volume_variant: None,
-            });
-        }
+        entries.push(VolumeEntry {
+            volume_number: num,
+            volume_variant: variant,
+        });
     }
     if entries.is_empty() {
         return Err(anyhow!("No volume number found in `{volume}`"));
     }
     entries.sort_by_key(|e| e.volume_number);
     let first = entries[0].clone();
-    let range = if entries.len() > 1 {
+    let range = if entries.len() > 1 && entries.iter().any(|e| e != &entries[0]) {
         Some(entries)
     } else {
         None
@@ -309,22 +334,25 @@ pub fn compile_pattern(pattern: &str) -> Result<(FancyRegex, Vec<String>)> {
             regex::escape(key)
         ))
         .unwrap();
-        let capture_style =
-            if key == "publishYear" && pattern.contains("{{publishYear}}-{{volumeNumber}}") {
-                // A greedy year would consume the first issue of a double issue.
-                "(?:[0-9]{4}|[^/]*)".to_string()
-            } else if let Some(cap) = bridge_re.captures(&reg_str) {
-                let bridge = &cap["bridge"];
-                if bridge.contains(' ') {
-                    // Escape `]` and `\` inside character class
-                    let safe_bridge = bridge.replace('\\', "\\\\").replace(']', "\\]");
-                    format!("(?:[{safe_bridge}]|[^/]?)+")
-                } else {
-                    "(?:[^/]?)+".to_string()
-                }
+        let capture_style = if key == "publishYear"
+            && (pattern.contains("{{publishYear}}-{{volumeNumber}}")
+                || pattern.contains("{{publishYear}}年{{volumeNumber}}"))
+        {
+            // A greedy year would consume the first issue of a double issue or an
+            // embedded parenthesized release date (e.g. `2025年38号(2025年8月20日発売号)`).
+            "(?:[0-9]{4}|[^/]*)".to_string()
+        } else if let Some(cap) = bridge_re.captures(&reg_str) {
+            let bridge = &cap["bridge"];
+            if bridge.contains(' ') {
+                // Escape `]` and `\` inside character class
+                let safe_bridge = bridge.replace('\\', "\\\\").replace(']', "\\]");
+                format!("(?:[{safe_bridge}]|[^/]?)+")
             } else {
                 "(?:[^/]?)+".to_string()
-            };
+            }
+        } else {
+            "(?:[^/]?)+".to_string()
+        };
         let named = format!("(?<{key}>{capture_style})");
         reg_str = reg_str.replacen(full_match, &named, 1);
     }
@@ -340,23 +368,52 @@ pub fn validate_pattern(pattern: &str) -> Result<()> {
     Ok(())
 }
 
-// A catch-all volume template can receive the entire issue when only the
-// parent folder carries the magazine title. Don't take a year from notes.
+// A catch-all volume template can receive the entire issue (with or without a
+// title prefix or trailing release tag) when only a fallback template matches.
+// Never match a parenthesized or bracketed release date like `(2019年10月12日発売)`.
 fn year_and_issue(value: &str) -> Option<(u32, &str)> {
     static YEAR_ISSUE: OnceLock<Regex> = OnceLock::new();
     let issue = YEAR_ISSUE.get_or_init(|| {
-        Regex::new(r"^([0-9]{4})年([0-9]{1,3}(?:月(?:[0-9]{1,2}日)?|[・-][0-9]{1,3}(?:合併)?)?号)$")
-            .unwrap()
+        Regex::new(
+            r"(?:^|[^0-9(\[（【])([12][0-9]{3})年([0-9]{1,3}(?:月(?:[0-9]{1,2}日(?:増刊)?)?|[・\-–—~〜～ー][0-9]{1,3}(?:合併)?)?(?:合併|増刊)?号)",
+        )
+        .unwrap()
     });
     let parts = issue.captures(value.trim())?;
     Some((parts[1].parse().ok()?, parts.get(2)?.as_str()))
+}
+
+// Recover when a lazy regex split a title at an interior parenthesized number
+// (e.g. `Title(30代)Continuation(11)` or `Title(26)Sub 1`), folding the prefix
+// back into `seriesName` and returning the real terminal volume token.
+fn recover_mid_title_paren(value: &str) -> Option<(&str, &str)> {
+    static MID_TITLE_PAREN: OnceLock<Regex> = OnceLock::new();
+    let re = MID_TITLE_PAREN.get_or_init(|| {
+        Regex::new(
+            r"^([0-9]+[^()]*\)[^\s].*?)(?:\s*\(([0-9]+(?:\.[0-9]+)?[A-Za-z_]?)\)|\s+([0-9]+(?:\.[0-9]+)?[A-Za-z_]?))\s*$",
+        )
+        .unwrap()
+    });
+    let caps = re.captures(value)?;
+    let continuation = caps.get(1)?.as_str().trim_end();
+    let real_vol = caps.get(2).or_else(|| caps.get(3))?.as_str();
+    Some((continuation, real_vol))
 }
 
 fn sanitize_groups(
     groups: &HashMap<String, String>,
     split_authors_by: &[String],
 ) -> Result<ContentMetaData> {
+    static TRAILING_SINGLE_VOL: OnceLock<Regex> = OnceLock::new();
+    let trailing_single = TRAILING_SINGLE_VOL
+        .get_or_init(|| Regex::new(r"-\s*第([0-9]+)(?:\.([0-9]+))?巻\s*$").unwrap());
+    static DECIMAL_VOL: OnceLock<Regex> = OnceLock::new();
+    let decimal_vol =
+        DECIMAL_VOL.get_or_init(|| Regex::new(r"^([0-9]+)\.([0-9]+)(?:\)|$|\s|巻|話)").unwrap());
+
     let mut meta = ContentMetaData::default();
+    let mut recovered_title_tail: Option<String> = None;
+    let has_publish_year = groups.contains_key("publishYear");
     for (key, value) in groups {
         match key.as_str() {
             "seriesName" => {
@@ -373,18 +430,43 @@ fn sanitize_groups(
                 }
             }
             "volumeNumber" => {
-                let volume = if groups.contains_key("publishYear") {
-                    value.as_str()
-                } else if let Some((year, issue)) = year_and_issue(value) {
-                    meta.publish_year = Some(year);
-                    issue
+                // Check for a trailing single-volume override appended to a pack range
+                // (e.g. `v01-02 - 第01巻` or `vol 01-10] 第04巻 - 第04巻`).
+                let mut effective = value.as_str();
+                if groups.contains_key("seriesName") {
+                    if let Some((tail, real_vol)) = recover_mid_title_paren(effective) {
+                        recovered_title_tail = Some(tail.to_string());
+                        effective = real_vol;
+                    }
+                }
+
+                if let Some(caps) = trailing_single.captures(effective) {
+                    meta.volume_number = Some(caps[1].parse()?);
+                    if let Some(sub) = caps.get(2) {
+                        meta.sub_chapter = Some(sub.as_str().parse()?);
+                    }
+                } else if let Some(caps) = decimal_vol.captures(effective.trim()) {
+                    meta.volume_number = Some(caps[1].parse()?);
+                    if meta.sub_chapter.is_none() {
+                        meta.sub_chapter = Some(caps[2].parse()?);
+                    }
                 } else {
-                    value.as_str()
-                };
-                let (num, variant, range) = sanitize_volumes(volume)?;
-                meta.volume_number = Some(num);
-                meta.volume_variant = variant;
-                meta.volume_range = range;
+                    let volume = if has_publish_year {
+                        effective
+                    } else if let Some((year, issue)) = year_and_issue(effective) {
+                        meta.publish_year = Some(year);
+                        issue
+                    } else {
+                        effective
+                    };
+                    let (num, variant, range) = sanitize_volumes_with_context(
+                        volume,
+                        has_publish_year || meta.publish_year.is_some(),
+                    )?;
+                    meta.volume_number = Some(num);
+                    meta.volume_variant = variant;
+                    meta.volume_range = range;
+                }
             }
             "subChapter" => {
                 meta.sub_chapter = Some(sanitize_number(value)?);
@@ -409,6 +491,10 @@ fn sanitize_groups(
             // junk / notes are intentionally ignored during metadata sanitization
             _ => {}
         }
+    }
+    if let (Some(tail), Some(series)) = (recovered_title_tail, meta.series_name.as_mut()) {
+        series.push('(');
+        series.push_str(&sanitize_text(&tail));
     }
     Ok(meta)
 }
@@ -474,16 +560,19 @@ pub fn get_file_metadata(
         }
     }
     // Some patterns capture chapter suffixes in notes or the volume itself.
+    // Skip when a magazine pattern captured publishYear without a volumeNumber.
     static CHAPTER: OnceLock<Regex> = OnceLock::new();
     let chapter = CHAPTER.get_or_init(|| {
         Regex::new(r"第([0-9]+)(?:[.]([0-9]+)[話回巻]|[話回]-?([0-9]+)|[話回])").unwrap()
     });
-    if let Some(caps) = chapter.captures(archive_path.split('/').next().unwrap_or_default()) {
-        if let Ok(n) = caps[1].parse::<u32>() {
-            if content_meta.volume_number.is_none_or(|v| v == n) {
-                content_meta.volume_number = Some(n);
-                if let Some(sub) = caps.get(2).or_else(|| caps.get(3)) {
-                    content_meta.sub_chapter = sub.as_str().parse().ok();
+    if content_meta.publish_year.is_none() || content_meta.volume_number.is_some() {
+        if let Some(caps) = chapter.captures(archive_path.split('/').next().unwrap_or_default()) {
+            if let Ok(n) = caps[1].parse::<u32>() {
+                if content_meta.volume_number.is_none_or(|v| v == n) {
+                    content_meta.volume_number = Some(n);
+                    if let Some(sub) = caps.get(2).or_else(|| caps.get(3)) {
+                        content_meta.sub_chapter = sub.as_str().parse().ok();
+                    }
                 }
             }
         }

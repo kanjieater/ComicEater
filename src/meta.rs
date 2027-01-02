@@ -100,7 +100,8 @@ pub fn write_metadata(
     let title = cfg
         .title_naming_conventions
         .iter()
-        .find_map(|t| apply_template(t, &vars));
+        .find_map(|t| apply_template(t, &vars))
+        .or_else(|| vars.get("fileName").cloned());
     let xml = crate::comic_info::render_comic_info_xml(&merged, title.as_deref())?;
     fs::write(tmp.path().join("ComicInfo.xml"), xml)?;
     fs::write(

@@ -738,3 +738,180 @@ fn decimal_volume_suffix_does_not_collapse_onto_the_whole_volume() {
     assert_eq!(item.metadata.sub_chapter, Some(5));
     assert!(item.metadata.volume_range.is_none());
 }
+
+#[test]
+fn magazine_without_space_before_year_separates_year_and_issue() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[1];
+    for (rel, expected) in [
+        (
+            "サンプル誌2024年01号 site01.invalid.cbz",
+            "サンプル誌 - 2024/サンプル誌 - 2024年01号.cbz",
+        ),
+        (
+            "サンプル誌2024年13号.cbz",
+            "サンプル誌 - 2024/サンプル誌 - 2024年13号.cbz",
+        ),
+        (
+            "サンプル誌 - 2024/サンプル誌2024年27号.cbz",
+            "サンプル誌 - 2024/サンプル誌 - 2024年27号.cbz",
+        ),
+    ] {
+        let input = Path::new(&q.queue_path).join(rel);
+        let item = identify_archive(&input, q, &q.queue_path).unwrap();
+        assert!(
+            item.output_file_path.ends_with(expected),
+            "{rel} -> {}",
+            item.output_file_path.display()
+        );
+    }
+}
+
+#[test]
+fn magazine_release_date_in_parens_does_not_overwrite_issue() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[1];
+    for (name, expected) in [
+        (
+            "見本誌 2025年38号(2025年8月20日発売号) [雑誌].cbz",
+            "見本誌 - 2025/見本誌 - 2025年38号.cbz",
+        ),
+        (
+            "見本誌 2027年4・5合併号(2026年12月23日発売号) [雑誌].cbz",
+            "見本誌 - 2027/見本誌 - 2027年04-05号.cbz",
+        ),
+        (
+            "見本誌 2024年02月01日増刊号.cbz",
+            "見本誌 - 2024/見本誌 - 2024年01-02号.cbz",
+        ),
+    ] {
+        let input = Path::new(&q.queue_path).join(name);
+        let item = identify_archive(&input, q, &q.queue_path).unwrap();
+        assert!(
+            item.output_file_path.ends_with(expected),
+            "{name} -> {}",
+            item.output_file_path.display()
+        );
+    }
+}
+
+#[test]
+fn magazine_space_and_plus_separated_double_issues_stay_ranges() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[1];
+    for (name, expected) in [
+        (
+            "Example_Mag_2023-06_07.rar",
+            "Example Mag - 2023年06-07号.rar",
+        ),
+        (
+            "Example Mag 2022-03 06b.zip",
+            "Example Mag - 2022年03-06b号.zip",
+        ),
+        (
+            "Example_Mag_2022-07w+08w.zip",
+            "Example Mag - 2022年07w-08w号.zip",
+        ),
+        (
+            "Example_Mag_2022-09w+10w_fix.cbz",
+            "Example Mag - 2022年09w-10w号.cbz",
+        ),
+        // Units, author story indices, and identical date pairs do not become bogus ranges.
+        (
+            "Example Mag 2015-25 105MB.cbz",
+            "Example Mag - 2015年25号.cbz",
+        ),
+        (
+            "Example Mag 1982-08 007 Author.cbz",
+            "Example Mag - 1982年08号.cbz",
+        ),
+        ("Example_Mag_2019-04-04.rar", "Example Mag - 2019年04号.rar"),
+    ] {
+        let input = Path::new(&q.queue_path).join(name);
+        let item = identify_archive(&input, q, &q.queue_path).unwrap();
+        assert!(
+            item.output_file_path.ends_with(expected),
+            "{name} -> {}",
+            item.output_file_path.display()
+        );
+    }
+}
+
+#[test]
+fn mid_title_parenthesized_number_recovers_full_title_and_volume() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[0];
+    for (name, expected) in [
+        (
+            "[20231120][甲 乙] 物語(30代)の生活(11) [出版].cbz",
+            "物語(30代)の生活/物語(30代)の生活 - 第11巻.cbz",
+        ),
+        (
+            "[20240318][甲 乙] 物語(30代)の生活(12) [出版].cbz",
+            "物語(30代)の生活/物語(30代)の生活 - 第12巻.cbz",
+        ),
+        (
+            "[20231023][甲] 暮らし(26)日記 1 [出版].cbz",
+            "暮らし(26)日記/暮らし(26)日記 - 第01巻.cbz",
+        ),
+        // Real parenthesized volume followed by a spaced subtitle stays split at the volume.
+        (
+            "[20231207][甲] 題名 (8) ~サブタイトル99~ [出版].cbz",
+            "題名/題名 - 第08巻.cbz",
+        ),
+        // Decimal volume inside parentheses preserves the fractional part.
+        (
+            "[20080306][一般コミック][甲] 作品（１．５） [出版].zip",
+            "作品/作品 - 第01.5話.zip",
+        ),
+    ] {
+        let input = Path::new(&q.queue_path).join(name);
+        let item = identify_archive(&input, q, &q.queue_path).unwrap();
+        assert!(
+            item.output_file_path.ends_with(expected),
+            "{name} -> {}",
+            item.output_file_path.display()
+        );
+    }
+}
+
+#[test]
+fn trailing_single_volume_overrides_pack_range_prefix() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[0];
+    for (rel, expected) in [
+        (
+            "作品/[甲] 作品 v01-02e - 第01巻.cbz",
+            "作品/作品 - 第01巻.cbz",
+        ),
+        (
+            "作品/[甲] 作品 v01-02e - 第02巻.cbz",
+            "作品/作品 - 第02巻.cbz",
+        ),
+        ("[甲] 作品 v01-02e.rar", "作品/作品 - 第01-02e巻.rar"),
+        ("作品/作品 - 第19-19巻.cbz", "作品/作品 - 第19巻.cbz"),
+    ] {
+        let input = Path::new(&q.queue_path).join(rel);
+        let item = identify_archive(&input, q, &q.queue_path).unwrap();
+        assert!(
+            item.output_file_path.ends_with(expected),
+            "{rel} -> {}",
+            item.output_file_path.display()
+        );
+    }
+}
+
+#[test]
+fn chapter_fallback_does_not_corrupt_magazine_year_only_match() {
+    let cfg = load_sample_config();
+    let q = &cfg.queue_folders[1];
+    let input = Path::new(&q.queue_path).join("[サンプル誌] [甲] 番外編 - 第70.2話.cbz");
+    let item = identify_archive(&input, q, &q.queue_path).unwrap();
+    assert_eq!(item.metadata.volume_number, None);
+    assert!(
+        item.output_file_path
+            .ends_with("サンプル誌/[サンプル誌] [甲] 番外編 - 第70.2話.cbz"),
+        "{}",
+        item.output_file_path.display()
+    );
+}

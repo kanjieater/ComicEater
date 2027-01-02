@@ -5,7 +5,9 @@ use crate::archive::{
 use crate::config::{CliOverrides, ResolvedConfig};
 use crate::covers::CoverClient;
 use crate::komga::KomgaClient;
-use crate::series::{enrich_with_anilist, identify_archive, move_identified_archives};
+use crate::series::{
+    enrich_with_anilist, identify_archive, move_identified_archives, unify_series,
+};
 use crate::utils::get_clean_path;
 use anyhow::Result;
 use clap::{ArgAction, Parser};
@@ -176,6 +178,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     Err(e) => error!("Failed to identify `{}`: {e}", a.display()),
                 }
             }
+            unify_series(&mut identified, qcfg, &qcfg.queue_path);
             enrich_with_anilist(&mut identified, qcfg).await?;
             for item in &identified {
                 info!(
@@ -382,6 +385,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
+            unify_series(&mut identified, &naming, &qcfg.maintenance_folder);
             enrich_with_anilist(&mut identified, &naming).await?;
             let results = move_identified_archives(&identified, &mpath);
             for (item, result) in identified.iter().zip(results) {
